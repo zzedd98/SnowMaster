@@ -377,7 +377,9 @@ MAX_LOGS_PER_INSTANCE = 1000
 MAX_HEARTBEAT_HISTORY = 1000  # buffer RAM par widget (deque)
 HEARTBEAT_HISTORY_DEDUP_S = 8  # ignore HB identiques rapprochés
 HEARTBEAT_HISTORY_DISPLAY_DEFAULT = 500  # lignes affichées par défaut dans la popup
-CARD_HEIGHT = 62  # compact
+DEFAULT_CARD_HEIGHT = 62
+MIN_CARD_HEIGHT = 46  # Deux lignes de texte, les bordures et l'écart entre cartes.
+MAX_CARD_HEIGHT = 100
 CARD_WIDTH = 320
 CARD_WIDTH_COMPACT = 160  # mode compact (sans boutons d'action)
 INSTANCES_H_SCROLL_WHEEL_STEP = 36  # px par cran molette (scroll horizontal fluide)
@@ -515,6 +517,7 @@ DEFAULT_PREFS = {
         "config_panel_visible": True,  # panneau central Configs / Boutons
         "right_panel_visible": True,  # panneau droite Sous-contrôleurs / détails
         "compact_instances": False,  # cartes instances sans boutons (plus étroites)
+        "card_height": DEFAULT_CARD_HEIGHT,
         "always_on_top": False,  # garder SnowMaster au-dessus des autres fenêtres
         "refresh_interval_active_ms": 5000,
         "refresh_interval_inactive_ms": 5000,  # fenêtre inactive / minimisée
@@ -557,8 +560,16 @@ def euro_counter_visible() -> bool:
         return True
 
 
+def instance_card_height() -> int:
+    try:
+        height = int(_prefs["ui"].get("card_height", DEFAULT_CARD_HEIGHT))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return DEFAULT_CARD_HEIGHT
+    return max(MIN_CARD_HEIGHT, min(height, MAX_CARD_HEIGHT))
+
+
 def screen_to_use() -> int:
-    """Préférence (settings.json → screen_to_use) : n° d'écran pour le premier plan (1 = gauche)."""
+    """Écran des lancements et du premier plan, numéroté depuis la gauche."""
     try:
         return max(1, int(_prefs.get("screen_to_use", 1)))
     except Exception:
@@ -2955,26 +2966,31 @@ def restore_visible_without_foreground(hwnd):
             pass
 
 
-def force_window_on_left_screen_no_activate(hwnd):
-    """Force la fenêtre sur l'écran le plus à gauche sans activation."""
+def place_launch_window(hwnd, *, restore=False):
+    """Place une fenêtre de l'instance sur l'écran choisi sans prendre le focus."""
     try:
         if not hwnd or not win32gui.IsWindow(hwnd):
             return False
-        restore_visible_without_foreground(hwnd)
-        monitor = get_leftmost_monitor()
-        x = int(monitor.get("left", 0))
-        y = int(monitor.get("top", 0))
+        if restore:
+            restore_visible_without_foreground(hwnd)
+        elif win32gui.IsIconic(hwnd):
+            return False
+        monitor = get_monitor_by_screen_number(screen_to_use())
+        x, y = monitor["left"], monitor["top"]
+        if win32gui.GetWindowRect(hwnd)[:2] == (x, y):
+            return True
         win32gui.SetWindowPos(
             int(hwnd),
-            win32con.HWND_NOTOPMOST,
+            0,
             x,
             y,
             0,
             0,
-            win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW,
+            win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE | win32con.SWP_NOZORDER,
         )
         return True
-    except Exception:
+    except Exception as e:
+        app_log_warn(f"Placement de la fenêtre {hwnd} impossible : {e}")
         return False
 
 
@@ -5216,18 +5232,41 @@ def apply_dark_blue_style(app: QApplication):
         QWidget { background-color:#0f172a; color:#e5e7eb; font-family:'Segoe UI','Inter','Roboto',sans-serif; font-size:14px; }
         QLabel#TitleLabel { font-size:22px; font-weight:700; color:#60a5fa; }
 
-        QLabel#CardTitle, QLabel#CardSubtitle, QLabel#ExtraLabel { background-color: transparent; }
+        QLabel#CardTitle, QLabel#CardSubtitle, QLabel#ExtraLabel,
+        QWidget#InstanceCardButtons { background-color: transparent; }
 
         /* Réduction supplémentaire des espaces internes pour diminuer "l'épaisseur" visuelle */
         QGroupBox { background-color:#111827; border:1px solid #1f2937; border-radius:10px; margin-top:4px; padding:4px; }
         QGroupBox::title { subcontrol-origin:margin; subcontrol-position:top left; padding:0 6px; color:#93c5fd; }
 
-        /* Onglets filtre instances (style Chrome compact) */
-        QWidget#InstancesPanel {
+        /* Bandeau et panneaux principaux */
+        QFrame#NavigationBar {
+            border: none;
+            border-bottom: 1px solid #334155;
+        }
+        QPushButton[panelToggle="true"] {
+            padding: 0;
+            background: #1e293b;
+            border: 1px solid #334155;
+            border-radius: 8px;
+        }
+        QPushButton[panelToggle="true"]:hover { background: #334155; }
+        QPushButton[panelToggle="true"]:checked {
+            background: #1d4ed8;
+            border-color: #3b82f6;
+        }
+        QPushButton[panelToggle="true"]:checked:hover { background: #2563eb; }
+        QPushButton[panelToggle="true"]:focus { border-color: #93c5fd; }
+        QWidget#DetailsPanel QPushButton {
+            padding: 6px 3px;
+            font-size: 12px;
+        }
+        QWidget#InstancesPanel, QWidget#ConfigDock, QWidget#DetailsPanel {
             background-color:#111827;
-            border:1px solid #1f2937;
+            border:1px solid #29374c;
             border-radius:10px;
         }
+        /* Onglets filtre instances (style Chrome compact) */
         QTabBar#InstancesFilterTabs {
             background: transparent;
         }
@@ -5271,7 +5310,12 @@ def apply_dark_blue_style(app: QApplication):
         QPushButton:hover { background-color:#3b82f6; }
         QPushButton:pressed { background-color:#1e40af; }
 
-        QSplitter::handle { background:#1f2937; width:6px; margin:4px 0; border-radius:3px; }
+        QSplitter#MainSplitter::handle:horizontal {
+            background: #334155;
+            margin: 6px 3px;
+            border-radius: 1px;
+        }
+        QSplitter#MainSplitter::handle:horizontal:hover { background: #60a5fa; }
 
         /* Cartes d'instance : légèrement plus claires et plus bleutées que le fond */
         QWidget#InstanceCard {
@@ -5437,10 +5481,10 @@ def apply_dark_blue_style(app: QApplication):
 
         /* Compteur d'instances actives — taille header (non cliquable) */
         QLabel#InstancesBigCount {
-            font-size: 14px;
-            font-weight: 600;
+            font-size: 17px;
+            font-weight: 700;
             color: #93c5fd;
-            padding: 6px 10px;
+            padding: 0 10px;
             border-radius: 10px;
             background: rgba(15, 23, 42, 0.55);
             border: 1px solid rgba(148, 163, 184, 0.28);
@@ -5449,13 +5493,14 @@ def apply_dark_blue_style(app: QApplication):
         /* Compteur € total (vert) — taille alignée sur les boutons du header */
         QLabel#EuroBigCounter {
             border-radius: 10px;
-            padding: 6px 10px;
+            padding: 0 7px;
+            margin: 0;
             background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
                         stop:0 rgba(6,78,59,0.98), stop:1 rgba(5,150,105,0.98));
             border: 1px solid rgba(16,185,129,0.35);
             color: #e7fef5;
             font-weight: 800;
-            font-size: 17px;
+            font-size: 18px;
         }
         QLabel#EuroBigCounter:hover {
             border-color: rgba(16,185,129,0.55);
@@ -5567,6 +5612,96 @@ def apply_dark_blue_style(app: QApplication):
 
 
 # =================== Small re-usable widgets ====================
+def _panel_toggle_icon(kind: str) -> QIcon:
+    """Les flèches indiquent l'action du prochain clic, même après restauration."""
+    icon = QIcon()
+    for state in (QIcon.Off, QIcon.On):
+        pixmap = QPixmap(48, 48)
+        pixmap.fill(Qt.transparent)
+        p = QPainter(pixmap)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.scale(2, 2)
+        color = QColor("#ffffff" if state == QIcon.On else "#cbd5e1")
+        p.setPen(QPen(color, 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        if kind == "config":
+            p.translate(12, 12)
+            p.drawEllipse(QPoint(0, 0), 7, 7)
+            p.drawEllipse(QPoint(0, 0), 3, 3)
+            p.setPen(QPen(color, 3, Qt.SolidLine, Qt.RoundCap))
+            for _ in range(8):
+                p.drawLine(0, -7, 0, -9)
+                p.rotate(45)
+        elif kind == "details":
+            p.drawRoundedRect(2, 4, 20, 16, 3, 3)
+            p.drawLine(13, 4, 13, 20)
+            p.drawLine(16, 9, 19, 9)
+            p.drawLine(16, 13, 19, 13)
+        else:
+            p.translate(12, 12)
+            tip, tail = (10, 2) if state == QIcon.On else (2, 10)
+            for _ in range(2):
+                p.drawLine(tail, 0, tip, 0)
+                p.drawLine(6, -4, tip, 0)
+                p.drawLine(6, 4, tip, 0)
+                p.rotate(180)
+        p.end()
+        icon.addPixmap(pixmap, QIcon.Normal, state)
+    return icon
+
+
+class NavigationBar(QFrame):
+    """Bandeau indépendant du splitter. Seules les actions changent de ligne."""
+
+    def __init__(self, counters, actions, toggles):
+        super().__init__()
+        self.setObjectName("NavigationBar")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(4, 6, 4, 6)
+        self._grid.setHorizontalSpacing(16)
+        self._grid.setVerticalSpacing(6)
+        self._grid.setColumnStretch(1, 1)
+        self._wrapped = False
+        self._groups = []
+        for col, widgets in enumerate((counters, actions, toggles)):
+            group = QWidget()
+            row = QHBoxLayout(group)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(6)
+            for widget in widgets:
+                if not isinstance(widget, StatusDot):
+                    widget.setFixedHeight(34)
+                widget.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+                row.addWidget(widget, 0, Qt.AlignVCenter)
+            self._groups.append(group)
+            self._grid.addWidget(group, 0, col, Qt.AlignLeft)
+
+    def minimumSizeHint(self):
+        # La fenêtre peut se réduire jusqu'à la largeur de la plus longue des deux lignes.
+        size = super().minimumSizeHint()
+        counters, actions, toggles = (g.sizeHint().width() for g in self._groups)
+        top = counters + toggles + 2 * self._grid.horizontalSpacing()
+        margins = self._grid.contentsMargins()
+        size.setWidth(max(top, actions) + margins.left() + margins.right())
+        return size
+
+    def event(self, event):
+        result = super().event(event)
+        if event.type() in (QEvent.Resize, QEvent.LayoutRequest) and hasattr(self, "_groups"):
+            required = sum(group.sizeHint().width() for group in self._groups)
+            required += 2 * self._grid.horizontalSpacing()
+            wrap = required > self._grid.contentsRect().width()
+            if wrap != self._wrapped:
+                self._wrapped = wrap
+                actions = self._groups[1]
+                self._grid.removeWidget(actions)
+                if wrap:
+                    self._grid.addWidget(actions, 1, 0, 1, 3, Qt.AlignLeft)
+                else:
+                    self._grid.addWidget(actions, 0, 1, Qt.AlignLeft)
+        return result
+
+
 class StatusDot(QLabel):
     def __init__(self, diameter=10, color=CLR_GREY):
         super().__init__()
@@ -8023,7 +8158,7 @@ class InstanceItemWidget(QWidget):
         self._cached_anim_on: Optional[bool] = None
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setContentsMargins(8, 0, 8, 0)
         lay.setSpacing(8)
         self._compact = False
 
@@ -8033,7 +8168,8 @@ class InstanceItemWidget(QWidget):
         lay.addWidget(self.dot, 0, Qt.AlignVCenter)
 
         textcol = QVBoxLayout()
-        textcol.setSpacing(1)
+        textcol.setSpacing(0)
+        textcol.setAlignment(Qt.AlignVCenter)
         self.lbl_title = QLabel(title)
         self.lbl_title.setObjectName("CardTitle")
         self.lbl_title.setAttribute(Qt.WA_TransparentForMouseEvents, True)
@@ -8205,10 +8341,10 @@ class InstanceItemWidget(QWidget):
         lay = self.layout()
         if lay is not None:
             if compact:
-                lay.setContentsMargins(8, 6, 8, 6)
+                lay.setContentsMargins(6, 0, 6, 0)
                 lay.setSpacing(6)
             else:
-                lay.setContentsMargins(10, 6, 10, 6)
+                lay.setContentsMargins(8, 0, 8, 0)
                 lay.setSpacing(8)
         self.updateGeometry()
 
@@ -8216,10 +8352,10 @@ class InstanceItemWidget(QWidget):
         return CARD_WIDTH_COMPACT if self._compact else CARD_WIDTH
 
     def minimumSizeHint(self):
-        return QSize(0, CARD_HEIGHT)
+        return QSize(0, MIN_CARD_HEIGHT - 2)  # QListWidget réserve 1 px de chaque côté.
 
     def sizeHint(self):
-        return QSize(self.card_width(), CARD_HEIGHT)
+        return QSize(self.card_width(), instance_card_height())
 
     def _init_glow_widgets(self):
         """Crée l'effet d'ombre et l'animation (une seule fois par carte)."""
@@ -8641,7 +8777,7 @@ class CustomSpinBox(QWidget):
 
     _BTN_W = 26
     _H = 26
-    _MAX_W = 140
+    _W = 96
 
     def __init__(
         self, parent=None, min_value=0, max_value=600, initial_value=0, suffix=""
@@ -8655,8 +8791,8 @@ class CustomSpinBox(QWidget):
         self._is_processing = False
 
         self.setFixedHeight(self._H)
-        self.setMaximumWidth(self._MAX_W)
-        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self.setFixedWidth(self._W)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -8930,15 +9066,14 @@ class SnowMasterGUI(QWidget):
         self._last_autopilot_active_key = None
         self._autopilot_status_text = "-"
 
-        # Header
-        header = QHBoxLayout()
-        header.setSizeConstraint(QHBoxLayout.SetNoConstraint)
         self.global_dot = StatusDot(12, CLR_GREY)
 
-        # Compteur € (ex-bas du dock) → header, même taille que les boutons généraux
+        # Le montant conserve sa largeur naturelle avec le léger retrait du style.
         self.panel_euros = ClickablePanel("0.00 €")
         self.panel_euros.setObjectName("EuroBigCounter")
         self.panel_euros.setAlignment(Qt.AlignCenter)
+        self.panel_euros.setMargin(0)
+        self.panel_euros.setIndent(0)
         self.panel_euros.setCursor(Qt.PointingHandCursor)
         self.panel_euros.setToolTip("Voir le détail des € générés")
         self.panel_euros.clicked.connect(self.open_revenue_window)
@@ -8952,7 +9087,6 @@ class SnowMasterGUI(QWidget):
                 self.panel_euros.setGraphicsEffect(shadow)
             except Exception:
                 pass
-        self.panel_euros.setVisible(euro_counter_visible())
 
         # Compteur d'instances actives (ex-dock config) → header, non cliquable
         self.lbl_instances_big = QLabel("0 instances")
@@ -9029,96 +9163,37 @@ class SnowMasterGUI(QWidget):
             compact_instances = False
         self._compact_instances = compact_instances
 
-        self.btn_toggle_config = QPushButton("⚙ Config")
-        self.btn_toggle_config.setCheckable(True)
-        self.btn_toggle_config.setChecked(cfg_visible)
-        self.btn_toggle_config.setCursor(Qt.PointingHandCursor)
-        self.btn_toggle_config.setToolTip(
-            "Afficher / masquer le panneau Configs & Boutons"
+        def panel_toggle(kind, label, checked, slot):
+            button = QPushButton()
+            button.setProperty("panelToggle", True)
+            button.setAccessibleName(label)
+            button.setToolTip(label)
+            button.setIcon(_panel_toggle_icon(kind))
+            button.setIconSize(QSize(21, 21))
+            button.setFixedWidth(36)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setCheckable(True)
+            button.setChecked(checked)
+            button.toggled.connect(slot)
+            return button
+
+        self.btn_toggle_config = panel_toggle(
+            "config", "Configurations et boutons", cfg_visible, self.on_toggle_config_panel
         )
-        self.btn_toggle_config.toggled.connect(self.on_toggle_config_panel)
-
-        self.btn_toggle_right = QPushButton("☰ Détails")
-        self.btn_toggle_right.setCheckable(True)
-        self.btn_toggle_right.setChecked(right_visible)
-        self.btn_toggle_right.setCursor(Qt.PointingHandCursor)
-        self.btn_toggle_right.setToolTip(
-            "Afficher / masquer le panneau Sous-contrôleurs & détails"
+        self.btn_toggle_right = panel_toggle(
+            "details", "Sous-contrôleurs et détails", right_visible,
+            self.on_toggle_right_panel,
         )
-        self.btn_toggle_right.toggled.connect(self.on_toggle_right_panel)
-
-        self.btn_toggle_compact = QPushButton("▣ Compact")
-        self.btn_toggle_compact.setCheckable(True)
-        self.btn_toggle_compact.setChecked(compact_instances)
-        self.btn_toggle_compact.setCursor(Qt.PointingHandCursor)
-        self.btn_toggle_compact.setToolTip(
-            "Mode compact : masque les boutons des cartes pour afficher plus d'instances"
+        self.btn_toggle_compact = panel_toggle(
+            "compact", "Mode compact", compact_instances, self.on_toggle_compact_instances
         )
-        self.btn_toggle_compact.toggled.connect(self.on_toggle_compact_instances)
-
-        _panel_toggle_ss = """
-            QPushButton {
-                background-color: #1e293b;
-                color: #94a3b8;
-                border: 1px solid #334155;
-                border-radius: 8px;
-                padding: 4px 10px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background-color: #334155;
-                color: #e2e8f0;
-            }
-            QPushButton:checked {
-                background-color: #1d4ed8;
-                color: #f8fafc;
-                border-color: #2563eb;
-            }
-        """
-        self.btn_toggle_config.setStyleSheet(_panel_toggle_ss)
-        self.btn_toggle_right.setStyleSheet(_panel_toggle_ss)
-        self.btn_toggle_compact.setStyleSheet(_panel_toggle_ss)
-
-        # Pas de largeur min sur le header (sauf le voyant, taille fixe)
-        for w in (
-            self.panel_euros,
-            self.lbl_instances_big,
-            self.btn_toggle_config,
-            self.btn_toggle_right,
-            self.btn_toggle_compact,
-            self.btn_new,
-            self.btn_launch_empty,
-            self.btn_all_reload,
-            self.btn_all_kill,
-            self.btn_clean,
-            self.btn_all_del,
-        ):
-            w.setMinimumWidth(0)
-            try:
-                w.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-            except Exception:
-                pass
-
-        # Voyant + boutons à gauche ; compteur instances + € collés après Terminer
-        header.addWidget(self.global_dot, 0, Qt.AlignVCenter)
-        header.addSpacing(10)
-        header.addWidget(self.btn_toggle_config, 0, Qt.AlignVCenter)
-        header.addWidget(self.btn_toggle_right, 0, Qt.AlignVCenter)
-        header.addWidget(self.btn_toggle_compact, 0, Qt.AlignVCenter)
-        ## header.addWidget(self.btn_new, 0, Qt.AlignVCenter)
-        header.addWidget(self.btn_launch_empty, 0, Qt.AlignVCenter)
-        header.addWidget(self.btn_all_reload, 0, Qt.AlignVCenter)
-        header.addWidget(self.btn_all_kill, 0, Qt.AlignVCenter)
-        header.addWidget(self.btn_clean, 0, Qt.AlignVCenter)
-        # header.addWidget(self.btn_all_del, 0, Qt.AlignVCenter)
-        header.addWidget(self.lbl_instances_big, 0, Qt.AlignVCenter)
-        header.addWidget(self.panel_euros, 0, Qt.AlignVCenter)
-        header.addStretch(1)
-
-        # Left column
-        left_col = QVBoxLayout()
-        left_col.setSizeConstraint(QVBoxLayout.SetNoConstraint)
-        left_col.addLayout(header)
+        self._update_compact_tooltip()
+        self.header = NavigationBar(
+            counters=(self.global_dot, self.lbl_instances_big, self.panel_euros),
+            actions=(self.btn_launch_empty, self.btn_all_reload, self.btn_all_kill, self.btn_clean),
+            toggles=(self.btn_toggle_config, self.btn_toggle_right, self.btn_toggle_compact),
+        )
+        self.panel_euros.setVisible(euro_counter_visible())
 
         group = QWidget()
         group.setObjectName("InstancesPanel")
@@ -9172,7 +9247,7 @@ class SnowMasterGUI(QWidget):
         self.list = ItemPerWidgetList()
         self.list.setObjectName("instancesList")
         # s'assurer que les petits pas de la scrollbar sont ceux d'un widget
-        self.list.verticalScrollBar().setSingleStep(CARD_HEIGHT)
+        self.list.verticalScrollBar().setSingleStep(instance_card_height())
         self.list.setFocusPolicy(Qt.StrongFocus)
         # self.list.setSelectionMode(QAbstractItemView.SingleSelection)
         self.list.setSelectionMode(
@@ -9200,12 +9275,6 @@ class SnowMasterGUI(QWidget):
         self._sc_kill_selected.activated.connect(self._on_delete_key_kill_selected)
         body_layout.addWidget(self.list)
         group_layout.addWidget(body, 1)
-
-        left_col.addWidget(group, 3)
-        left_w = QWidget()
-        left_w.setLayout(left_col)
-        left_w.setMinimumWidth(0)
-        left_w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         # Dock config (modifié : ajoute "délai entre lancements" + "mode")
         self.btn_save_cfg = QPushButton("💾 Enregistrer config")
@@ -9304,10 +9373,20 @@ class SnowMasterGUI(QWidget):
             suffix="",
         )
         self.spin_screen_to_use.setToolTip(
-            "Numéro d'écran pour « Mettre au premier plan ».\n"
+            "Écran des lancements manuels, programmés et de la mise au premier plan.\n"
             "1 = écran tout à gauche, 2 = celui à sa droite, etc."
         )
         self.spin_screen_to_use.valueChanged.connect(self.on_change_screen_to_use)
+
+        self.spin_card_height = CustomSpinBox(
+            self, min_value=MIN_CARD_HEIGHT, max_value=MAX_CARD_HEIGHT,
+            initial_value=instance_card_height(),
+        )
+        self.spin_card_height.setToolTip(
+            f"Hauteur des cartes en mode normal et compact ({MIN_CARD_HEIGHT} à "
+            f"{MAX_CARD_HEIGHT} px, par défaut {DEFAULT_CARD_HEIGHT} px)."
+        )
+        self.spin_card_height.valueChanged.connect(self.on_change_card_height)
 
         # ComboBox : Mode pour le chargement d'une config (load_only / load_and_launch)
         self.chk_instance_launch = QCheckBox("Load and launch")
@@ -9361,9 +9440,25 @@ class SnowMasterGUI(QWidget):
 
         self.configDock = QWidget()
         self.configDock.setObjectName("ConfigDock")
-        cfg_v = QVBoxLayout(self.configDock)
-        cfg_v.setContentsMargins(10, 12, 10, 12)
+        dock_layout = QVBoxLayout(self.configDock)
+        dock_layout.setContentsMargins(8, 6, 8, 8)
+        dock_layout.setSpacing(10)
+
+        # Laisser les réglages défiler plutôt que de superposer leurs boutons.
+        config_scroll = QScrollArea()
+        config_scroll.setFrameShape(QFrame.NoFrame)
+        config_scroll.setWidgetResizable(True)
+        config_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        config_scroll.setStyleSheet(
+            "QScrollBar:vertical { width: 10px; margin: 4px 2px; }"
+        )
+        config_content = QWidget()
+        config_content.setMinimumWidth(1)
+        cfg_v = QVBoxLayout(config_content)
+        cfg_v.setContentsMargins(0, 0, 0, 0)
         cfg_v.setSpacing(10)
+        config_scroll.setWidget(config_content)
+        dock_layout.addWidget(config_scroll, 1)
 
         # Groupes réductibles avec sauvegarde des préférences
         inst_group_collapsible = CollapsibleGroupBox("Configs")
@@ -9406,15 +9501,17 @@ class SnowMasterGUI(QWidget):
             row.setSpacing(8)
             lbl = QLabel(label_text)
             lbl.setStyleSheet("color:#cbd5e1; font-size:12px;")
-            lbl.setWordWrap(False)
+            lbl.setWordWrap(True)
+            lbl.setToolTip(spin.toolTip())
             row.addWidget(lbl, 1)
             row.addWidget(spin, 0, Qt.AlignRight | Qt.AlignVCenter)
             inst_group_collapsible.addLayout(row)
 
-        _add_spin_row("Délai entre lancements (s)", self.spin_launch_delay)
-        _add_spin_row("Délai reddot (min. 60s)", self.spin_reddot)
-        _add_spin_row("Délai relance reddot (s)", self.spin_reddot_relaunch_delay)
+        _add_spin_row("Entre lancements (s)", self.spin_launch_delay)
+        _add_spin_row("Seuil reddot (s)", self.spin_reddot)
+        _add_spin_row("Relance reddot (s)", self.spin_reddot_relaunch_delay)
         _add_spin_row("Écran premier plan", self.spin_screen_to_use)
+        _add_spin_row("Hauteur carte (px)", self.spin_card_height)
         # inst_group_collapsible.addWidget(self.chk_instance_launch)
 
         ap_group_collapsible = CollapsibleGroupBox("Autopilote")
@@ -9536,7 +9633,7 @@ class SnowMasterGUI(QWidget):
         """
         self.btn_panic.clicked.connect(self.on_panic_toggle)
         self._refresh_panic_button()
-        cfg_v.addWidget(self.btn_panic)
+        dock_layout.addWidget(self.btn_panic)
 
         # ----- Données & remplissage -----
         # On utilise le store global _revenue_data (protégé par _revenue_lock)
@@ -9570,7 +9667,7 @@ class SnowMasterGUI(QWidget):
         # Calcul initial
         self.update_revenue_counter()
 
-        self.configDock.setMinimumWidth(220)
+        self.configDock.setMinimumWidth(230)
         self.configDock.setMaximumWidth(480)
         self.configDock.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         self.configDock.setStyleSheet(
@@ -9580,6 +9677,7 @@ class SnowMasterGUI(QWidget):
 
         # Right column
         right = QVBoxLayout()
+        right.setContentsMargins(8, 6, 8, 8)
         cap2 = QLabel("Sous-contrôleurs")
         cap2.setStyleSheet("color:#93c5fd; font-weight:600;")
         right.addWidget(cap2)
@@ -9632,6 +9730,7 @@ class SnowMasterGUI(QWidget):
 
         for b in (self.btn_focus_d, self.btn_reload_d, self.btn_kill_d, self.btn_del_d):
             b.setCursor(Qt.PointingHandCursor)
+            b.setIconSize(QSize(16, 16))
             b.setMinimumWidth(0)
             b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
@@ -9639,22 +9738,18 @@ class SnowMasterGUI(QWidget):
         focus_icon_d = get_icon("focus")
         if not focus_icon_d.isNull():
             self.btn_focus_d.setIcon(focus_icon_d)
-            self.btn_focus_d.setIconSize(QSize(20, 20))
 
         play_icon_d = get_icon("play")
         if not play_icon_d.isNull():
             self.btn_reload_d.setIcon(play_icon_d)
-            self.btn_reload_d.setIconSize(QSize(20, 20))
 
         stop_icon_d = get_icon("stop")
         if not stop_icon_d.isNull():
             self.btn_kill_d.setIcon(stop_icon_d)
-            self.btn_kill_d.setIconSize(QSize(20, 20))
 
         trash_icon_d = get_icon("trash")
         if not trash_icon_d.isNull():
             self.btn_del_d.setIcon(trash_icon_d)
-            self.btn_del_d.setIconSize(QSize(20, 20))
 
         grid_btns.addWidget(self.btn_focus_d, 0, 0)
         grid_btns.addWidget(self.btn_reload_d, 0, 1)
@@ -9669,6 +9764,7 @@ class SnowMasterGUI(QWidget):
         right.addWidget(self.details, 0)
 
         right_w = QWidget()
+        right_w.setObjectName("DetailsPanel")
         right_w.setLayout(right)
         right_w.setMinimumWidth(240)
         right_w.setMaximumWidth(640)
@@ -9679,9 +9775,11 @@ class SnowMasterGUI(QWidget):
         # Splitter redimensionnable (instances | config | détails)
         self.main_splitter = QSplitter(Qt.Horizontal)
         self.main_splitter.setObjectName("MainSplitter")
+        # La largeur minimale du bandeau reste indépendante des panneaux ouverts.
+        self.main_splitter.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.main_splitter.setChildrenCollapsible(False)
         self.main_splitter.setHandleWidth(8)
-        self.main_splitter.addWidget(left_w)
+        self.main_splitter.addWidget(group)
         self.main_splitter.addWidget(self.configDock)
         self.main_splitter.addWidget(right_w)
 
@@ -9704,9 +9802,10 @@ class SnowMasterGUI(QWidget):
         self.right_panel.setVisible(self.btn_toggle_right.isChecked())
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSizeConstraint(QVBoxLayout.SetNoConstraint)
-        root.addWidget(self.main_splitter)
+        root.setContentsMargins(8, 0, 8, 6)
+        root.setSpacing(6)
+        root.addWidget(self.header)
+        root.addWidget(self.main_splitter, 1)
 
         # Timer / autopilot
         self._list_widths_dirty = True
@@ -10008,11 +10107,11 @@ class SnowMasterGUI(QWidget):
         if not getattr(self, "_list_widths_dirty", True):
             return
         self._list_widths_dirty = False
-        w = self._card_width()
+        size = QSize(self._card_width(), instance_card_height())
         for i in range(self.list.count()):
             it = self.list.item(i)
-            if it:
-                it.setSizeHint(QSize(w, CARD_HEIGHT))
+            if it and it.sizeHint() != size:
+                it.setSizeHint(size)
 
     def _sync_refresh_timer_interval(self):
         try:
@@ -10646,7 +10745,7 @@ class SnowMasterGUI(QWidget):
         if it is None:
             it = QListWidgetItem()
             it.setData(Qt.UserRole, title)
-            it.setSizeHint(QSize(self._card_width(), CARD_HEIGHT))
+            it.setSizeHint(QSize(self._card_width(), instance_card_height()))
 
             card = InstanceItemWidget(title=inst.title)
             card.set_compact_mode(getattr(self, "_compact_instances", False))
@@ -13639,25 +13738,37 @@ class SnowMasterGUI(QWidget):
         save_prefs(_prefs)
         QTimer.singleShot(0, self._restore_splitter_sizes)
 
+    def _update_compact_tooltip(self):
+        self.btn_toggle_compact.setToolTip(
+            "Agrandir les cartes et afficher leurs boutons"
+            if self._compact_instances
+            else "Réduire les cartes en mode compact"
+        )
+
     def on_toggle_compact_instances(self, checked: bool):
         """Active / désactive le mode compact des cartes d'instances."""
         self._compact_instances = bool(checked)
+        self._update_compact_tooltip()
         _prefs.setdefault("ui", {})["compact_instances"] = self._compact_instances
         save_prefs(_prefs)
-        self._apply_compact_instances_mode()
+        self._apply_card_layout()
 
-    def _apply_compact_instances_mode(self):
-        """Applique le mode compact à toutes les cartes déjà créées."""
-        compact = bool(getattr(self, "_compact_instances", False))
-        w = self._card_width()
+    def on_change_card_height(self, value: int):
+        _prefs.setdefault("ui", {})["card_height"] = value
+        save_prefs(_prefs)
+        self._apply_card_layout()
+
+    def _apply_card_layout(self):
+        """Redimensionne aussi les cartes masquées par le filtre sans les recréer."""
+        self.list.verticalScrollBar().setSingleStep(instance_card_height())
         for i in range(self.list.count()):
             it = self.list.item(i)
             if not it:
                 continue
             card = self.list.itemWidget(it)
-            if card is not None and hasattr(card, "set_compact_mode"):
-                card.set_compact_mode(compact)
-            it.setSizeHint(QSize(w, CARD_HEIGHT))
+            if card is not None:
+                card.set_compact_mode(self._compact_instances)
+                card.updateGeometry()
         self._list_widths_dirty = True
         self._adjust_item_widths()
         try:
@@ -13713,7 +13824,7 @@ class SnowMasterGUI(QWidget):
             app_log_warn(f"Impossible d'appliquer always-on-top: {e}")
 
     def on_change_screen_to_use(self, value: int):
-        """Met à jour l'écran utilisé pour « Mettre au premier plan »."""
+        """Choisit l'écran des prochains lancements et passages au premier plan."""
         n = max(1, int(value))
         _prefs["screen_to_use"] = n
         save_prefs(_prefs)
@@ -14889,6 +15000,13 @@ def screen_area(use_virtual=False):
     else:
         w = win32api.GetSystemMetrics(0)
         h = win32api.GetSystemMetrics(1)
+        # La fenêtre peut se créer sur le moniteur principal puis changer d'écran.
+        # Garder le plus petit seuil évite de manquer un client lancé en basse résolution.
+        target = get_monitor_by_screen_number(screen_to_use())
+        if target["width"] * target["height"] < w * h:
+            return target["width"] * target["height"], (
+                target["left"], target["top"], target["right"], target["bottom"]
+            )
         return max(1, w * h), (0, 0, w, h)
 
 
@@ -14988,6 +15106,7 @@ def wait_for_windows_with_early_register(
                         area = get_window_area(h)
                         if area <= 0 or area >= threshold:
                             continue
+                        place_launch_window(h)
                         ok = click_connexion_button(
                             h,
                             image_path=early_connexion_image,
@@ -15073,6 +15192,7 @@ def wait_for_windows_with_early_register(
                 if area >= threshold:
                     set_flow_log_context(pid=cpid)
                     flow_log("Fenêtre principale détectée")
+                    place_launch_window(h, restore=True)
                     return h, cpid
 
         time.sleep(poll_interval)
@@ -15086,6 +15206,7 @@ def _set_launch_window_title(hwnd, title):
     try:
         if not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
             return
+        place_launch_window(hwnd)
         win32gui.SetWindowText(hwnd, f"Lancement de {title}")
         # Demande utilisateur: réduire la fenêtre de chargement juste après renommage.
         try:
@@ -15206,6 +15327,7 @@ def wait_for_large_window_for_process(
                         area = get_window_area(h)
                         if area <= 0 or area >= threshold:
                             continue
+                        place_launch_window(h)
                         ok = click_connexion_button(
                             h,
                             image_path=connexion_image,
@@ -15274,6 +15396,7 @@ def wait_for_large_window_for_process(
                             _log_empty(
                                 f"GRANDE FENÊTRE trouvée hwnd={h} cpid={cpid} area={area}"
                             )
+                    place_launch_window(h, restore=True)
                     return h, cpid
         poll_count += 1
         time.sleep(poll_interval)
@@ -15368,31 +15491,15 @@ def run_snowbot_flow(
         except Exception:
             pass
 
-        # 1er passage à gauche : dès que la fenêtre principale existe (avant le lock workflow).
-        # Évite de laisser une fenêtre "random" au milieu pendant l'attente du lock.
-        if APP_VARIANT == "ankabot":
-            try:
-                force_window_on_left_screen_no_activate(main_hwnd)
-            except Exception:
-                pass
-
         flow_log("Attente du verrou souris")
         acquire_mouse_lock(owner=title, ttl=180.0)
         acquired = True
         flow_log("Verrou souris acquis")
 
-        def _force_left(where: str):
-            if APP_VARIANT != "ankabot":
-                return
-            try:
-                force_window_on_left_screen_no_activate(main_hwnd)
-            except Exception:
-                pass
-
-        # AnkaBot : ne pas appeler SetForegroundWindow (clics 100 % messages Win32).
-        # SnowBot : comportement historique (fenêtre à gauche + premier plan pour fiabilité).
+        # Le client a pu rétablir sa position pendant l'attente du verrou.
+        # AnkaBot reste en arrière-plan, SnowBot demande le premier plan.
         if APP_VARIANT == "ankabot":
-            _force_left("initial")
+            place_launch_window(main_hwnd, restore=True)
         else:
             bring_to_front(main_hwnd)
         time.sleep(0.35)
