@@ -201,8 +201,9 @@ import urllib.request
 
 import re
 
-# add at top of file:
-from playwright.sync_api import sync_playwright, TimeoutError as PWTimeoutError
+from functools import lru_cache
+from html.parser import HTMLParser
+import math
 
 # Bot Discord pour effacer les messages
 # import discord
@@ -227,6 +228,10 @@ AUTOPILOT_DIR = os.path.join(ANKADIR, "autopilot")
 PREFS_FILE = os.path.join(CONFIGS_DIR, SETTINGS_BASENAME)
 INSTANCES_FILE = os.path.join(CONFIGS_DIR, "instances.json")
 HOLDINGS_STATE_PATH = os.path.join(CONFIGS_DIR, "holdings.json")
+PRICE_CACHE_PATH = os.path.join(
+    os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(),
+    "SnowMaster", "cache", "prices-v1.json",
+)
 
 # -------------------- Logging fichier --------------------
 # S'assurer que le dossier existe AVANT de créer les handlers
@@ -373,7 +378,6 @@ HEARTBEAT_RED_S = 480  # Délai par défaut avant qu'un voyant passe au rouge (8
 
 # Fichier panic.txt (toggle Panic TS) — chemin dans settings.json → "panic_file"
 PANIC_FILE_PATH = ""
-MAX_LOGS_PER_INSTANCE = 1000
 MAX_HEARTBEAT_HISTORY = 1000  # buffer RAM par widget (deque)
 HEARTBEAT_HISTORY_DEDUP_S = 8  # ignore HB identiques rapprochés
 HEARTBEAT_HISTORY_DISPLAY_DEFAULT = 500  # lignes affichées par défaut dans la popup
@@ -3192,28 +3196,44 @@ def flash_master_window(hwnd: int, count: int = 5):
         print(f"[FLASH] FlashWindowEx failed: {e}")
 
 
-def get_main_hwnd(pid: int):
-    result, max_area = None, 0
+def _visible_windows_by_pid():
+    windows = {}
 
-    def enum_handler(hwnd, _):
-        nonlocal result, max_area
+    def collect(hwnd, _):
         try:
-            if not win32gui.IsWindowVisible(hwnd):
-                return
-            _, wnd_pid = win32process.GetWindowThreadProcessId(hwnd)
-            if wnd_pid != pid:
-                return
-            if win32gui.GetWindow(hwnd, win32con.GW_OWNER):
-                return
-            l, t, r, b = win32gui.GetWindowRect(hwnd)
-            area = max(0, r - l) * max(0, b - t)
-            if area > max_area:
-                max_area = area
-                result = hwnd
+            if win32gui.IsWindowVisible(hwnd):
+                pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+                windows.setdefault(pid, []).append(hwnd)
         except Exception:
-            pass
+            pass  # La fenêtre a pu disparaître pendant EnumWindows.
 
-    win32gui.EnumWindows(enum_handler, None)
+    win32gui.EnumWindows(collect, None)
+    return windows
+
+
+def _current_windows(pid, windows):
+    # Revalider chaque handle avant toute action, même si le cliché est très récent.
+    if windows is None:
+        windows = _visible_windows_by_pid()
+    for hwnd in windows.get(pid, ()):
+        try:
+            if win32gui.IsWindowVisible(hwnd) and win32process.GetWindowThreadProcessId(hwnd)[1] == pid:
+                yield hwnd
+        except Exception:
+            continue
+
+
+def get_main_hwnd(pid: int, windows=None):
+    result, max_area = None, 0
+    for hwnd in _current_windows(pid, windows):
+        try:
+            if win32gui.GetWindow(hwnd, win32con.GW_OWNER):
+                continue
+            area = get_window_area(hwnd)
+            if area > max_area:
+                max_area, result = area, hwnd
+        except Exception:
+            continue
     return result
 
 
@@ -3250,7 +3270,6 @@ class InstanceState:
         self.last_heartbeat: float = 0.0
         self.last_reset: float = 0.0  # <-- NOUVEAU : date/heure du dernier lancement
 
-        self.logs: Deque[str] = deque(maxlen=MAX_LOGS_PER_INSTANCE)
         self.stopped: bool = False
         self.awaiting_first_hb: bool = True
         self.controller_path: Optional[str] = None
@@ -3267,6 +3286,12 @@ class InstanceState:
         self._hb_dedup_ts: float = 0.0
 
 
+@lru_cache(maxsize=256)
+def _history_string(value: str) -> str:
+    """Partage les libellés répétés entre entrées, avec un cache borné."""
+    return value
+
+
 class HeartbeatSubLine:
     """Une ligne d'historique = un sous-contrôleur dans un heartbeat, ou un marqueur reset."""
 
@@ -3277,8 +3302,7 @@ class HeartbeatSubLine:
         "sub_ts",
         "label",
         "is_green",
-        "line_text",
-        "filter_key",
+        "_reset_text",
         "is_reset",
         "show_in_launch_tab",
     )
@@ -3291,21 +3315,33 @@ class HeartbeatSubLine:
         sub_ts: float,
         label: str,
         is_green: bool,
-        line_text: str,
+        line_text: Optional[str] = None,
         *,
         is_reset: bool = False,
         show_in_launch_tab: bool = True,
     ):
         self.batch_ts = float(batch_ts)
-        self.sub_id = sub_id
-        self.alias = alias
+        self.sub_id = _history_string(sub_id) if len(sub_id) <= 128 else sub_id
+        self.alias = _history_string(alias) if len(alias) <= 128 else alias
         self.sub_ts = float(sub_ts)
-        self.label = label
+        self.label = _history_string(label) if len(label) <= 128 else label
         self.is_green = bool(is_green)
-        self.line_text = line_text
-        self.filter_key = sub_id
+        self._reset_text = line_text
         self.is_reset = bool(is_reset)
         self.show_in_launch_tab = bool(show_in_launch_tab)
+
+    @property
+    def filter_key(self):
+        return self.sub_id
+
+    @property
+    def line_text(self) -> str:
+        # Conserver la couleur constatée à réception, même si le seuil change.
+        if self._reset_text is not None:
+            return self._reset_text
+        return _format_hb_sub_line(
+            self.sub_ts, self.sub_id, self.alias, self.label, self.is_green
+        )
 
 
 def _hb_sub_is_green(sub_ts: float, ref_now: float) -> bool:
@@ -3314,9 +3350,8 @@ def _hb_sub_is_green(sub_ts: float, ref_now: float) -> bool:
 
 
 def _format_hb_sub_line(
-    sub_ts: float, sub_id: str, alias: str, label: str, ref_now: float
-) -> Tuple[str, bool]:
-    is_green = _hb_sub_is_green(sub_ts, ref_now)
+    sub_ts: float, sub_id: str, alias: str, label: str, is_green: bool
+) -> str:
     try:
         hhmmss = (
             datetime.fromtimestamp(sub_ts).strftime("%H:%M:%S")
@@ -3331,11 +3366,12 @@ def _format_hb_sub_line(
         parts.append(alias)
     if label:
         parts.append(label)
-    line = "  ".join(parts)
-    return line, is_green
+    return "  ".join(parts)
 
 
-def _record_heartbeat_history(inst: InstanceState, data: dict, now_ts: float) -> None:
+def _record_heartbeat_history(
+    inst: InstanceState, data: dict, now_ts: float, parsed=None
+) -> None:
     """Append une ligne par sous-contrôleur (dédupliqué, sans I/O disque)."""
     if not hb_history_storage_enabled():
         return
@@ -3345,35 +3381,18 @@ def _record_heartbeat_history(inst: InstanceState, data: dict, now_ts: float) ->
     ).strip()
 
     sub_rows: List[Tuple[str, str, float]] = []
-    if "subcontrollers" in data:
-        parsed = _parse_subcontrollers(data.get("subcontrollers"), now_ts)
-        for sid, info in parsed.items():
-            alias = (
-                str(info.get("alias") or sid) if isinstance(info, dict) else str(sid)
-            )
-            try:
-                sub_ts = (
-                    float(info.get("ts"))
-                    if isinstance(info, dict) and info.get("ts") is not None
-                    else float(now_ts)
-                )
-            except Exception:
-                sub_ts = float(now_ts)
-            sub_rows.append((str(sid), alias, sub_ts))
-    elif inst.sub_map:
-        for sid, info in inst.sub_map.items():
-            alias = (
-                str(info.get("alias") or sid) if isinstance(info, dict) else str(sid)
-            )
-            try:
-                sub_ts = (
-                    float(info.get("ts"))
-                    if isinstance(info, dict) and info.get("ts") is not None
-                    else float(now_ts)
-                )
-            except Exception:
-                sub_ts = float(now_ts)
-            sub_rows.append((str(sid), alias, sub_ts))
+    if parsed is None:
+        parsed = (
+            _parse_subcontrollers(data["subcontrollers"], now_ts)
+            if "subcontrollers" in data else inst.sub_map
+        )
+    for sid, info in parsed.items():
+        alias = str(info.get("alias") or sid) if isinstance(info, dict) else str(sid)
+        try:
+            sub_ts = float(info["ts"]) if isinstance(info, dict) and info.get("ts") is not None else now_ts
+        except (ValueError, TypeError):
+            sub_ts = now_ts
+        sub_rows.append((str(sid), alias, sub_ts))
 
     if not sub_rows:
         sub_rows = [("Master", "Master", float(now_ts))]
@@ -3390,9 +3409,8 @@ def _record_heartbeat_history(inst: InstanceState, data: dict, now_ts: float) ->
     inst._hb_dedup_ts = now_ts
 
     for sid, alias, sub_ts in sub_rows:
-        line_text, is_green = _format_hb_sub_line(sub_ts, sid, alias, label, now_ts)
         inst.hb_history.append(
-            HeartbeatSubLine(now_ts, sid, alias, sub_ts, label, is_green, line_text)
+            HeartbeatSubLine(now_ts, sid, alias, sub_ts, label, _hb_sub_is_green(sub_ts, now_ts))
         )
 
 
@@ -4230,7 +4248,12 @@ def api_heartbeat():
     if not title:
         return jsonify({"err": "missing title"}), 400
     now_ts = time.time()
+    parsed = (
+        _parse_subcontrollers(data["subcontrollers"], now_ts)
+        if "subcontrollers" in data else None
+    )
     with _state_lock:
+        new_instance = title not in _instances
         inst = _instances.get(title) or InstanceState(title)
         inst.title = title
         inst.stopped = False
@@ -4248,10 +4271,8 @@ def api_heartbeat():
                 pass
 
         # subcontrollers
-        if "subcontrollers" in data:
-            parsed = _parse_subcontrollers(data["subcontrollers"], now_ts)
-            for k, v in parsed.items():
-                inst.sub_map[k] = v
+        if parsed is not None:
+            inst.sub_map.update(parsed)
 
         # autres métadonnées
         if data.get("controller"):
@@ -4273,18 +4294,15 @@ def api_heartbeat():
         if getattr(inst, "restored_recently", False):
             inst.restored_recently = False
 
-        _record_heartbeat_history(inst, data, now_ts)
+        _record_heartbeat_history(inst, data, now_ts, parsed)
 
         # sauvegarde dans le state global
         _instances[title] = inst
 
-    # s'assure que l'UI voit bien l'instance (créée si manquante) et met à jour
+    # Les deux signaux aboutissent à la même file de rafraîchissement.
     try:
-        bus.new_instance.emit(title)
-    except Exception:
-        pass
-    try:
-        bus.instance_updated.emit(title)
+        signal = bus.new_instance if new_instance else bus.instance_updated
+        signal.emit(title)
     except Exception:
         pass
 
@@ -4296,12 +4314,11 @@ def api_log():
     data = _read_payload()
     title = _extract_title(data)
     msg = data.get("message")
-    level = data.get("level", "INFO")
     if not title or msg is None:
         return jsonify({"err": "missing fields"}), 400
     with _state_lock:
         inst = _instances.get(title) or InstanceState(title)
-        inst.logs.append(f"{datetime.now().strftime('%H:%M:%S')} [{level}] {msg}")
+        # /log reste un signal de vie. Aucun écran ne relit le corps du message.
         inst.last_heartbeat = time.time()
         inst.stopped = False
         _instances[title] = inst
@@ -4710,248 +4727,98 @@ def _servers_eur_for_holdings(data: dict) -> Dict[str, float]:
     return {srv: _normalize_price_entry(val)["eur"] for srv, val in raw.items()}
 
 
-def _scrape_leskamas_with_playwright(
-    timeout=15000, headless=True, allowed_display_names=None, display_to_scrape_map=None
-) -> dict:
-    """
-    allowed_display_names: liste de noms côté app (ex: 'Hell Mina')
-    display_to_scrape_map: dict affichage -> nom dans la table (ex: 'Hell Mina' -> 'HellMina')
-    """
-    url = "https://www.leskamas.com/vendre-des-kamas.html"
-    servers_map = {}
-    rows = []
+class _PriceTables(HTMLParser):
+    """Lit les cellules du HTML public, y compris les balises imbriquées et les entités."""
 
-    # Prépare l’ensemble des noms “tels qu’affichés sur le site”
-    allowed_display_names = allowed_display_names or []
-    display_to_scrape_map = display_to_scrape_map or {}
-    allowed_scrape_names = {
-        _normalize_server(display_to_scrape_map.get(d, d))
-        for d in allowed_display_names
-    }
+    def __init__(self):
+        super().__init__()
+        self.tables = []
+        self.table = self.row = self.cell = None
+        self.skip = False
 
-    try:
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=headless)
-            page = browser.new_page()
-            page.set_default_navigation_timeout(timeout)
-            page.goto(url)
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self.table = []
+            self.tables.append(self.table)
+        if self.table is None:
+            return
+        if tag == "tr":
+            self.row = []
+            self.table.append(self.row)
+        elif tag in ("td", "th") and self.row is not None:
+            self.cell = []
+        elif tag in ("script", "style"):
+            self.skip = True
+        elif tag == "br" and self.cell is not None:
+            self.cell.append(" ")
 
-            page.wait_for_selector("table", timeout=8000)
+    def handle_data(self, data):
+        if self.cell is not None and not self.skip:
+            self.cell.append(data)
 
-            # trouve la table qui contient “Serveur” dans l’entête
-            tables = page.query_selector_all("table")
-            chosen = None
-            for t in tables:
-                txt = (t.inner_text() or "").lower()
-                if "serveur" in txt or "server" in txt:
-                    chosen = t
-                    break
-            if chosen is None and tables:
-                chosen = tables[0]
-
-            # header -> index des colonnes
-            header_cells = chosen.query_selector_all("thead th, thead td")
-            col_names = []
-            if header_cells:
-                col_names = [h.inner_text().strip().lower() for h in header_cells]
-            else:
-                first_tr = chosen.query_selector("tr")
-                if first_tr:
-                    col_names = [
-                        h.inner_text().strip().lower()
-                        for h in first_tr.query_selector_all("td, th")
-                    ]
-
-            idx_server = None
-            idx_status = None
-            for i, name in enumerate(col_names):
-                n = (name or "").lower()
-                if "serveur" in n or "server" in n:
-                    idx_server = i
-                if "stat" in n or "stock" in n or "status" in n:
-                    idx_status = i
-
-            col_idx = _resolve_price_columns(col_names)
-
-            for tr in chosen.query_selector_all("tbody tr, tr"):
-                tds = tr.query_selector_all("td, th")
-                if not tds or len(tds) < 2:
-                    continue
-                texts = [(td.inner_text() or "").strip() for td in tds]
-
-                server_raw = (
-                    texts[idx_server]
-                    if (idx_server is not None and idx_server < len(texts))
-                    else texts[0]
-                )
-                server_scraped = _normalize_server(server_raw)
-                if not server_scraped:
-                    continue
-
-                srv_low = server_scraped.lower()
-                if srv_low.startswith("dofus ") or "saisonnier" in srv_low:
-                    continue
-
-                if allowed_scrape_names and server_scraped not in allowed_scrape_names:
-                    continue
-
-                prices = _extract_prices_from_row(texts, col_idx)
-                if not _has_any_price(prices):
-                    continue
-
-                status = (
-                    texts[idx_status]
-                    if (idx_status is not None and idx_status < len(texts))
-                    else texts[-1]
-                )
-
-                rows.append(
-                    {
-                        "server_scraped": server_scraped,
-                        "prices": prices,
-                        "price": prices["eur"],
-                        "status": status,
-                    }
-                )
-                servers_map[server_scraped] = prices
-
-            browser.close()
-    except Exception as e:
-        return {"servers": servers_map, "rows": rows, "error": str(e)}
-
-    return {"servers": servers_map, "rows": rows}
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self.skip = False
+        elif tag in ("td", "th") and self.cell is not None:
+            self.row.append(" ".join("".join(self.cell).split()))
+            self.cell = None
+        elif tag == "tr":
+            self.row = self.cell = None
+        elif tag == "table":
+            self.table = self.row = self.cell = None
 
 
-def _scrape_ventekamas_with_playwright(
-    timeout=15000,
-    headless=True,
-    allowed_display_names=None,
-    display_to_scrape_map=None,
-    url="https://ventekamas.com/vendre-des-kamas/?lang=fr",
-) -> dict:
-    """
-    Scrape la grille des prix sur ventekamas.com (table Formidable / table-prices).
+def _read_price_page(url, timeout, allowed_display_names, display_to_scrape_map):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "SnowMaster/1.0",
+        "Accept": "text/html",
+        "Accept-Language": "fr",
+    })
+    parser = _PriceTables()
+    with urllib.request.urlopen(req, timeout=timeout / 1000) as response:
+        limit = 2 * 1024 * 1024
+        body = response.read(limit + 1)
+        if len(body) > limit:
+            raise ValueError("Page de prix trop volumineuse")
+        parser.feed(body.decode(response.headers.get_content_charset() or "utf-8"))
+        parser.close()
 
-    Même forme de retour que _scrape_leskamas_with_playwright :
-    - ``servers`` : dict serveur -> {eur, usdt, dhs}
-    - ``rows`` : server_scraped, prices, price (=eur), status
+    names = display_to_scrape_map or {}
+    allowed = {_normalize_server(names.get(d, d)) for d in allowed_display_names}
+    for table in parser.tables:
+        if not table:
+            continue
+        header = [s.lower() for s in table[0]]
+        server = next((i for i, s in enumerate(header) if "serveur" in s or "server" in s), None)
+        status = next((i for i, s in enumerate(header) if "stat" in s or "stock" in s), None)
+        columns = _resolve_price_columns(header)
+        if server is None or status is None or None in columns.values():
+            continue
+        servers, rows = {}, []
+        last_col = max(server, status, *columns.values())
+        for cells in table[1:]:
+            if len(cells) <= last_col:
+                continue
+            name = _normalize_server(cells[server])
+            if name not in allowed:
+                continue
+            prices = _extract_prices_from_row(cells, columns)
+            if not _has_any_price(prices):
+                continue
+            servers[name] = prices
+            rows.append({"server_scraped": name, "prices": prices,
+                         "price": prices["eur"], "status": cells[status]})
+        if servers:
+            return {"servers": servers, "rows": rows}
+    raise ValueError("Tableau de prix introuvable")
 
-    allowed_display_names / display_to_scrape_map : même sémantique que pour LesKamas.
-    """
-    servers_map = {}
-    rows = []
 
-    allowed_display_names = allowed_display_names or []
-    display_to_scrape_map = display_to_scrape_map or {}
-    allowed_scrape_names = {
-        _normalize_server(display_to_scrape_map.get(d, d))
-        for d in allowed_display_names
-    }
+def _scrape_leskamas(**kwargs):
+    return _read_price_page("https://www.leskamas.com/vendre-des-kamas.html", **kwargs)
 
-    try:
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=headless)
-            page = browser.new_page()
-            page.set_default_navigation_timeout(timeout)
-            page.goto(url)
 
-            page.wait_for_selector(
-                "table.table-prices, table.with_frm_style", timeout=12000
-            )
-
-            chosen = page.query_selector("table.table-prices")
-            if chosen is None:
-                for t in page.query_selector_all("table"):
-                    txt = (t.inner_text() or "").lower()
-                    if "serveur" in txt and "skrill" in txt:
-                        chosen = t
-                        break
-            if chosen is None:
-                tables = page.query_selector_all("table")
-                chosen = tables[0] if tables else None
-            if chosen is None:
-                browser.close()
-                return {
-                    "servers": servers_map,
-                    "rows": rows,
-                    "error": "Aucune table de prix trouvée sur Ventekamas",
-                }
-
-            header_cells = chosen.query_selector_all("thead th, thead td")
-            col_names = []
-            if header_cells:
-                col_names = [h.inner_text().strip().lower() for h in header_cells]
-            else:
-                first_tr = chosen.query_selector("tr")
-                if first_tr:
-                    col_names = [
-                        h.inner_text().strip().lower()
-                        for h in first_tr.query_selector_all("td, th")
-                    ]
-
-            idx_server = None
-            idx_status = None
-            for i, name in enumerate(col_names):
-                n = (name or "").lower()
-                if "serveur" in n or "server" in n:
-                    idx_server = i
-                if "stock" in name or "stat" in name:
-                    idx_status = i
-
-            col_idx = _resolve_price_columns(col_names)
-
-            tr_list = chosen.query_selector_all("tbody tr")
-            if not tr_list:
-                tr_list = chosen.query_selector_all("tr")[1:]
-
-            for tr in tr_list:
-                tds = tr.query_selector_all("td, th")
-                if not tds or len(tds) < 2:
-                    continue
-                texts = [(td.inner_text() or "").strip() for td in tds]
-
-                server_raw = (
-                    texts[idx_server]
-                    if (idx_server is not None and idx_server < len(texts))
-                    else texts[0]
-                )
-                server_scraped = _normalize_server(server_raw)
-                if not server_scraped:
-                    continue
-
-                # Ignorer les lignes de section (ex. "Dofus Kamas", "Dofus Retro Saisonniers")
-                srv_low = server_scraped.lower()
-                if srv_low.startswith("dofus ") or "saisonnier" in srv_low:
-                    continue
-
-                if allowed_scrape_names and server_scraped not in allowed_scrape_names:
-                    continue
-
-                prices = _extract_prices_from_row(texts, col_idx)
-                if not _has_any_price(prices):
-                    continue
-
-                status = (
-                    texts[idx_status]
-                    if (idx_status is not None and idx_status < len(texts))
-                    else (texts[-1] if len(texts) > 1 else "")
-                )
-
-                rows.append(
-                    {
-                        "server_scraped": server_scraped,
-                        "prices": prices,
-                        "price": prices["eur"],
-                        "status": status,
-                    }
-                )
-                servers_map[server_scraped] = prices
-
-            browser.close()
-    except Exception as e:
-        return {"servers": servers_map, "rows": rows, "error": str(e)}
-
-    return {"servers": servers_map, "rows": rows}
+def _scrape_ventekamas(**kwargs):
+    return _read_price_page("https://ventekamas.com/vendre-des-kamas/?lang=fr", **kwargs)
 
 
 def _scraped_to_display_maps(scraped: dict) -> tuple:
@@ -4984,8 +4851,8 @@ def _scraped_to_display_maps(scraped: dict) -> tuple:
 # Sources de prix scrapées : (libellé colonne UI, fonction scrape).
 # Ajouter une entrée ici pour intégrer un nouveau site dynamiquement.
 PRICE_SCRAPE_SOURCES: List[Tuple[str, object]] = [
-    ("LesKamas", _scrape_leskamas_with_playwright),
-    # ("VenteKamas", _scrape_ventekamas_with_playwright),  # désactivé — ralentit le scraping
+    ("LesKamas", _scrape_leskamas),
+    # ("VenteKamas", _scrape_ventekamas),  # désactivé — ralentit le scraping
 ]
 PRIMARY_PRICE_SOURCE = PRICE_SCRAPE_SOURCES[0][0]
 
@@ -5140,61 +5007,103 @@ def _configure_currency_combo(combo: QComboBox):
     )
 
 
-def fetch_reference_prices_async(on_done=None):
-    """Scrape toutes les sources, met à jour _revenue_data et notifie l'UI."""
+def _install_prices(sources, statuses, timestamp, *, cached=False):
+    """Ne jamais écraser des cours valides par une réponse incomplète ou illisible."""
+    if type(timestamp) not in (int, float) or not 0 < timestamp <= time.time() + 60:
+        raise ValueError("Date des prix incorrecte")
+    expected = set(ALLOWED_SERVERS_DISPLAY)
+    if not isinstance(sources, dict) or not isinstance(statuses, dict):
+        raise ValueError("Format des prix incorrect")
+    if not sources or not set(sources).issubset(label for label, _ in PRICE_SCRAPE_SOURCES):
+        raise ValueError("Source de prix inconnue")
+    for label, prices in sources.items():
+        if not isinstance(prices, dict) or not isinstance(statuses.get(label), dict):
+            raise ValueError("Format de source incorrect")
+        if set(prices) != expected or set(statuses[label]) != expected:
+            raise ValueError("Tableau de prix incomplet")
+        for name, currencies in prices.items():
+            for cur in PRICE_CURRENCIES:
+                value = currencies[cur]
+                if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+                    raise ValueError(f"Taux {cur} invalide pour {name}")
+            if not isinstance(statuses[label][name], str) or not statuses[label][name].strip():
+                raise ValueError(f"Statut absent pour {name}")
+
+    servers = _average_eur_prices_from_sources(sources)
+    with _revenue_lock:
+        _revenue_data.update(
+            price_sources=sources, status_by_source=statuses, servers=servers,
+            status=statuses.get(PRIMARY_PRICE_SOURCE, {}), last_scrape_ts=timestamp,
+            prices_cached=cached,
+        )
+        holdings = _revenue_data.setdefault("holdings", {})
+        for kind in ("TS", "M"):
+            amounts = holdings.setdefault(kind, {})
+            for server in servers:
+                amounts.setdefault(server, 0)
+    return len(servers)
+
+
+def _load_price_cache():
+    try:
+        with open(PRICE_CACHE_PATH, encoding="utf-8") as f:
+            data = json.loads(f.read(256 * 1024))
+        _install_prices(data["sources"], data["statuses"], data["timestamp"], cached=True)
+    except FileNotFoundError:
+        pass
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, OverflowError) as exc:
+        app_log_warn(f"Cache des prix ignoré : {exc}")
+
+
+def _save_price_cache(sources, statuses, timestamp):
+    directory = os.path.dirname(PRICE_CACHE_PATH)
+    os.makedirs(directory, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory, delete=False
+        ) as f:
+            tmp = f.name
+            json.dump({"timestamp": timestamp, "sources": sources, "statuses": statuses}, f)
+        os.replace(tmp, PRICE_CACHE_PATH)
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+_price_fetch_lock = threading.Lock()
+_price_fetch_thread = None
+
+
+def fetch_reference_prices_async():
+    """Lancement et bouton Refresh partagent la requête en cours."""
+    global _price_fetch_thread
 
     def _job():
         success = False
         count = 0
         err = ""
         try:
-            scrape_kwargs = dict(
-                timeout=15000,
-                headless=True,
-                allowed_display_names=ALLOWED_SERVERS_DISPLAY,
-                display_to_scrape_map=SERVER_SCRAPE_NAME,
-            )
-
-            price_sources: Dict[str, Dict[str, Dict[str, float]]] = {}
-            status_by_source: Dict[str, Dict[str, str]] = {}
-            errors: List[str] = []
-
+            sources, statuses, errors = {}, {}, []
             for label, scrape_fn in PRICE_SCRAPE_SOURCES:
-                scraped = scrape_fn(**scrape_kwargs)
-                servers_map, status_map = _scraped_to_display_maps(scraped)
-                if servers_map:
-                    price_sources[label] = servers_map
-                    status_by_source[label] = status_map
-                elif scraped.get("error"):
-                    errors.append(f"{label}: {scraped.get('error')}")
-
-            reference_servers = _average_eur_prices_from_sources(price_sources)
-
-            if not price_sources:
-                detail = "; ".join(errors) if errors else "aucune source"
-                raise Exception("Playwright scraping error: " + detail)
-
-            with _revenue_lock:
-                _revenue_data["price_sources"] = price_sources
-                _revenue_data["status_by_source"] = status_by_source
-                _revenue_data["servers"] = reference_servers
-                _revenue_data.setdefault("price_currency", DEFAULT_PRICE_CURRENCY)
-                _revenue_data.setdefault(
-                    "price_display_mode", DEFAULT_PRICE_DISPLAY_MODE
-                )
-                _revenue_data.setdefault("status", {})
-                _revenue_data["status"] = status_by_source.get(PRIMARY_PRICE_SOURCE, {})
-                _revenue_data.setdefault("holdings", {"TS": {}, "M": {}})
-                for kind in ("TS", "M"):
-                    for s in (reference_servers or {}).keys():
-                        _revenue_data["holdings"][kind].setdefault(s, 0)
-                _revenue_data["last_scrape_ts"] = time.time()
-
-            count = len(reference_servers or {})
-            success = count > 0
-            if errors:
-                err = "; ".join(errors)
-
+                try:
+                    result = scrape_fn(
+                        timeout=15000,
+                        allowed_display_names=ALLOWED_SERVERS_DISPLAY,
+                        display_to_scrape_map=SERVER_SCRAPE_NAME,
+                    )
+                    sources[label], statuses[label] = _scraped_to_display_maps(result)
+                except Exception as exc:
+                    errors.append(f"{label} : {exc}")
+            if not sources:
+                raise ValueError(" / ".join(errors) or "Aucune source")
+            timestamp = time.time()
+            count = _install_prices(sources, statuses, timestamp)
+            success = True
+            try:
+                _save_price_cache(sources, statuses, timestamp)
+            except OSError as exc:
+                app_log_warn(f"Écriture du cache des prix impossible : {exc}")
             # notifier UI pour recalculer les euros
             try:
                 bus.revenue_updated.emit()
@@ -5203,22 +5112,26 @@ def fetch_reference_prices_async(on_done=None):
 
         except Exception as e:
             err = str(e)
-            print("Error scraping prices:", err)
+            with _revenue_lock:
+                ts = _revenue_data.get("last_scrape_ts")
+                if ts:
+                    _revenue_data["prices_cached"] = True
+            if ts:
+                err = f"Cours du {datetime.fromtimestamp(ts):%d/%m/%Y %H:%M} conservés"
+                bus.revenue_updated.emit()
+            app_log_warn(f"Actualisation des prix impossible : {e}")
         finally:
             # notifier le statut du scraping (OK/KO, nb serveurs, message)
             try:
                 bus.prices_fetch_finished.emit(success, count, err)
             except Exception:
                 pass
-            if on_done:
-                try:
-                    on_done()
-                except Exception:
-                    pass
 
-    t = threading.Thread(target=_job, daemon=True)
-    t.start()
-    return t
+    with _price_fetch_lock:
+        if _price_fetch_thread is None or not _price_fetch_thread.is_alive():
+            _price_fetch_thread = threading.Thread(target=_job, daemon=True)
+            _price_fetch_thread.start()
+        return _price_fetch_thread
 
 
 def run_server():
@@ -6970,17 +6883,7 @@ class RevenueDialog(QDialog):
             # Affiche un statut neutre pendant le fetch
             self._set_fetch_status("Refresh en cours …", "neutral")
 
-            def _done():
-                # Re-active le bouton et remet le texte dans le thread UI
-                QTimer.singleShot(
-                    0,
-                    lambda: (
-                        self.btn_refresh_prices.setEnabled(True),
-                        self.btn_refresh_prices.setText("Refresh"),
-                    ),
-                )
-
-            fetch_reference_prices_async(on_done=_done)
+            fetch_reference_prices_async()
         except Exception:
             self.btn_refresh_prices.setEnabled(True)
             self.btn_refresh_prices.setText("Refresh")
@@ -8140,7 +8043,7 @@ class InstanceItemWidget(QWidget):
     requestDelete = Signal(str)
     requestHistory = Signal(str)
 
-    def __init__(self, title: str):
+    def __init__(self, title: str, compact: bool = False):
         super().__init__()
         self.title_id = title
         self.setObjectName("InstanceCard")
@@ -8160,7 +8063,10 @@ class InstanceItemWidget(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 0, 8, 0)
         lay.setSpacing(8)
-        self._compact = False
+        self._compact = None
+        self._running = False
+        self.btns_host = None
+        self.btn_focus = self.btn_reload = self.btn_kill = self.btn_del = None
 
         self.dot = StatusDot(10)
         # Clics / double-clics gérés par la carte (sélection, focus), pas par les enfants
@@ -8180,6 +8086,20 @@ class InstanceItemWidget(QWidget):
         textcol.addWidget(self.lbl_extra)
         lay.addLayout(textcol, 1)
 
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_context_menu)
+        self.setToolTip(
+            "Double-clic : mettre au premier plan\n"
+            "Shift+clic (stoppée) : lancer l'instance\n"
+            "Suppr : terminer le process"
+        )
+        # Évite que la carte impose ~320px de largeur min à toute la fenêtre
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.set_compact_mode(compact)
+
+    def _create_buttons(self):
+        lay = self.layout()
         self.btns_host = QWidget()
         self.btns_host.setObjectName("InstanceCardButtons")
         btns = QHBoxLayout(self.btns_host)
@@ -8242,17 +8162,23 @@ class InstanceItemWidget(QWidget):
         )
         self.btn_kill.clicked.connect(lambda: self.requestKill.emit(self.title_id))
         self.btn_del.clicked.connect(lambda: self.requestDelete.emit(self.title_id))
+        self._sync_reload_button()
 
-        self.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.customContextMenuRequested.connect(self._show_context_menu)
-        self.setToolTip(
-            "Double-clic : mettre au premier plan\n"
-            "Shift+clic (stoppée) : lancer l'instance\n"
-            "Suppr : terminer le process"
+    def _reload_tooltip(self):
+        return (
+            "L'instance tourne déjà (heartbeat/PID/HWND OK)"
+            if self._running else "Relancer l'instance arrêtée"
         )
-        # Évite que la carte impose ~320px de largeur min à toute la fenêtre
-        self.setMinimumWidth(0)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def _sync_reload_button(self):
+        if self.btn_reload is not None:
+            self.btn_reload.setEnabled(not self._running)
+            self.btn_reload.setToolTip(self._reload_tooltip())
+
+    def set_running(self, running: bool):
+        if running != self._running:
+            self._running = running
+            self._sync_reload_button()
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -8305,8 +8231,8 @@ class InstanceItemWidget(QWidget):
         act_focus.triggered.connect(lambda: self.requestFocus.emit(self.title_id))
 
         act_reload = QAction(_icon_or_empty("play"), "Lancer l'instance", menu)
-        act_reload.setEnabled(self.btn_reload.isEnabled())
-        act_reload.setToolTip(self.btn_reload.toolTip() or "")
+        act_reload.setEnabled(not self._running)
+        act_reload.setToolTip(self._reload_tooltip())
         act_reload.triggered.connect(lambda: self.requestRelaunch.emit(self.title_id))
 
         act_kill = QAction(_icon_or_empty("stop"), "Terminer le processus", menu)
@@ -8329,7 +8255,14 @@ class InstanceItemWidget(QWidget):
         menu.addAction(act_del)
         menu.addSeparator()
         menu.addAction(act_history)
-        menu.exec(self.mapToGlobal(pos))
+        try:
+            menu.exec(self.mapToGlobal(pos))
+        finally:
+            # La carte propriétaire peut elle-même avoir été supprimée via le menu.
+            try:
+                menu.deleteLater()
+            except RuntimeError:
+                pass
 
     def set_compact_mode(self, compact: bool):
         """Masque les boutons d'action et réduit la largeur utile de la carte."""
@@ -8337,7 +8270,14 @@ class InstanceItemWidget(QWidget):
         if self._compact == compact:
             return
         self._compact = compact
-        self.btns_host.setVisible(not compact)
+        if compact and self.btns_host is not None:
+            self.btns_host.hide()
+            self.layout().removeWidget(self.btns_host)
+            self.btns_host.deleteLater()
+            self.btns_host = None
+            self.btn_focus = self.btn_reload = self.btn_kill = self.btn_del = None
+        elif not compact:
+            self._create_buttons()
         lay = self.layout()
         if lay is not None:
             if compact:
@@ -9941,22 +9881,11 @@ class SnowMasterGUI(QWidget):
                         inst.awaiting_first_hb = False  # <--- sinon jaune
                         inst.restored_recently = False  # <--- évite violet au lancement
 
-                        # On enregistre l'instance
-                        _instances[title] = inst
+                        with _state_lock:
+                            _instances.setdefault(title, inst)
 
-                        # création du widget visuel (sur thread GUI)
-                        QTimer.singleShot(
-                            0, lambda t=title, i=inst: self._ensure_item(t, i)
-                        )
-
-                QTimer.singleShot(
-                    0,
-                    lambda: (
-                        self.refresh_list_full(),
-                        self.update_global_dot(),
-                        self.update_instances_count(),
-                    ),
-                )
+                # Créer les cartes une seule fois après le chargement du lot.
+                QTimer.singleShot(0, self.refresh_list_full)
 
         except Exception as e:
             print("Autoload instances failed:", e)
@@ -10067,25 +9996,6 @@ class SnowMasterGUI(QWidget):
         except Exception:
             pass
 
-    def _update_card_buttons_state(
-        self, title: str, inst: InstanceState, card_widget: QWidget
-    ):
-        """Active/désactive les boutons de la carte selon l'état courant."""
-        try:
-            running = self._is_instance_running(inst)
-            if getattr(card_widget, "_last_reload_running", None) == running:
-                return
-            card_widget._last_reload_running = running
-            if hasattr(card_widget, "btn_reload") and card_widget.btn_reload:
-                card_widget.btn_reload.setEnabled(not running)
-                card_widget.btn_reload.setToolTip(
-                    "L'instance tourne déjà (heartbeat/PID/HWND OK)"
-                    if running
-                    else "Relancer l'instance arrêtée"
-                )
-        except Exception:
-            pass
-
     def _reset_instance_order(self):
         """Vide l'ordre des instances côté mémoire + prefs, puis persiste."""
         try:
@@ -10167,23 +10077,12 @@ class SnowMasterGUI(QWidget):
         self._pending_bus_titles.clear()
         if not titles:
             return
-        selected = self.selected_title()
-        need_details = False
-        need_subs = False
-        for t in titles:
-            with _state_lock:
-                inst = _instances.get(t)
-            if inst:
-                self._ensure_item(t, inst)
-            if t == selected:
-                need_details = True
-                need_subs = True
-        if need_details:
-            self.update_selected_details(force=True)
-        if need_subs:
+        running = self._update_cards(titles)
+        if self.selected_title() in titles:
+            self.update_selected_details(force=True, running=running)
             self.update_sub_list()
         self._schedule_global_dot_update()
-        self.update_instances_count()
+        self.update_instances_count(running)
 
     @staticmethod
     def fmt_last_update(ts: float, with_label: bool = False) -> str:
@@ -10283,14 +10182,10 @@ class SnowMasterGUI(QWidget):
         try:
             if inst.stopped:
                 return False
-            pid_ok = is_pid_alive(inst.pid)
-            hwnd_ok = is_hwnd_valid(inst.hwnd)
-            hb_ok = False
             if inst.last_heartbeat and inst.last_heartbeat > 0:
-                hb_ok = (time.time() - float(inst.last_heartbeat)) < float(
-                    HEARTBEAT_RED_S
-                )
-            return pid_ok or hwnd_ok or hb_ok
+                if time.time() - float(inst.last_heartbeat) < float(HEARTBEAT_RED_S):
+                    return True
+            return is_hwnd_valid(inst.hwnd) or is_pid_alive(inst.pid)
         except Exception:
             return False
 
@@ -10543,7 +10438,7 @@ class SnowMasterGUI(QWidget):
         #     import traceback
         #     app_log_error(f"   Traceback: {traceback.format_exc()}")
 
-    def update_instances_count(self):
+    def update_instances_count(self, running=None):
         """Met à jour le grand label 'Instances' avec total + actives."""
         try:
             with _state_lock:
@@ -10555,7 +10450,7 @@ class SnowMasterGUI(QWidget):
         reddot = 0
         for inst in instances_snapshot:
             try:
-                if self._is_instance_running(inst):
+                if self._running_in_batch(inst, running):
                     active += 1
                 if self._is_instance_reddot(inst):
                     reddot += 1
@@ -10602,6 +10497,12 @@ class SnowMasterGUI(QWidget):
                     "servers": dict(_revenue_data.get("servers") or {}),
                 }
                 holds = _revenue_data.get("holdings") or {"TS": {}, "M": {}}
+                cached_ts = _revenue_data.get("last_scrape_ts") if _revenue_data.get("prices_cached") else None
+            tip = "Voir le détail des € générés"
+            if cached_ts:
+                tip += f"\\nCours en cache du {datetime.fromtimestamp(cached_ts):%d/%m/%Y %H:%M}"
+            if self.panel_euros.toolTip() != tip:
+                self.panel_euros.setToolTip(tip)
 
             servers = _servers_eur_for_holdings(snap)
             total = 0.0
@@ -10683,8 +10584,13 @@ class SnowMasterGUI(QWidget):
         bar.style().polish(bar)
         bar.update()
 
+    def _running_in_batch(self, inst, running):
+        if running is not None and inst in running:
+            return running[inst]
+        return self._is_instance_running(inst)
+
     def _instance_matches_filter(
-        self, inst: Optional[InstanceState], mode: Optional[str] = None
+        self, inst: Optional[InstanceState], mode: Optional[str] = None, running=None
     ) -> bool:
         if not inst:
             return False
@@ -10694,7 +10600,7 @@ class SnowMasterGUI(QWidget):
             return True
         if mode == "active":
             try:
-                return self._is_instance_running(inst)
+                return self._running_in_batch(inst, running)
             except Exception:
                 return False
         is_manual = bool(getattr(inst, "manual_empty", False))
@@ -10709,19 +10615,11 @@ class SnowMasterGUI(QWidget):
         if not hasattr(self, "list") or self.list is None:
             return
         mode = self._instances_filter_mode()
-        titles = []
-        for i in range(self.list.count()):
-            it = self.list.item(i)
-            if it and it.data(Qt.UserRole):
-                titles.append(it.data(Qt.UserRole))
+        items = self._items_by_title()
         with _state_lock:
-            snap = {t: _instances.get(t) for t in titles}
+            snap = {t: _instances.get(t) for t in items}
         changed = False
-        for i in range(self.list.count()):
-            it = self.list.item(i)
-            if not it:
-                continue
-            title = it.data(Qt.UserRole)
+        for title, it in items.items():
             visible = self._instance_matches_filter(snap.get(title), mode)
             if it.isHidden() == (not visible):
                 continue
@@ -10740,15 +10638,48 @@ class SnowMasterGUI(QWidget):
         self.update_selected_details()
         self.update_sub_list()
 
-    def _ensure_item(self, title: str, inst: InstanceState):
-        it = self._get_item_by_title(title)
+    def _items_by_title(self):
+        # Cliché local au rafraîchissement, également valide après un glisser-déposer.
+        return {
+            it.data(Qt.UserRole): it
+            for i in range(self.list.count())
+            if (it := self.list.item(i)) is not None
+        }
+
+    def _update_cards(self, titles=None):
+        items = self._items_by_title()
+        with _state_lock:
+            snapshot = {
+                title: _instances[title]
+                for title in (items if titles is None else titles)
+                if title in _instances
+            }
+        if titles is None:
+            for title in items.keys() - snapshot.keys():
+                items[title].setHidden(True)
+        running = {}
+        mode = self._instances_filter_mode()
+        for title, inst in snapshot.items():
+            running[inst] = self._is_instance_running(inst)
+            self._ensure_item(title, inst, items.get(title), mode, running)
+
+        known = set(self.instance_order)
+        additions = [t for t in snapshot if t not in known]
+        if additions:
+            self.instance_order.extend(additions)
+            _prefs.setdefault("instances", {})["order"] = list(self.instance_order)
+            save_prefs(_prefs)
+        self._adjust_item_widths()
+        self.update_card_selection_styles()
+        return running
+
+    def _ensure_item(self, title, inst, it, mode, running):
         if it is None:
             it = QListWidgetItem()
             it.setData(Qt.UserRole, title)
             it.setSizeHint(QSize(self._card_width(), instance_card_height()))
 
-            card = InstanceItemWidget(title=inst.title)
-            card.set_compact_mode(getattr(self, "_compact_instances", False))
+            card = InstanceItemWidget(title=inst.title, compact=self._compact_instances)
 
             # def _bind_click(ev, _it=it, _card=card):
             #     if ev.button() == Qt.LeftButton:
@@ -10921,46 +10852,30 @@ class SnowMasterGUI(QWidget):
 
         card: InstanceItemWidget = self.list.itemWidget(it)
         if card:
-            if not getattr(card, "_hb_history_connected", False):
-                card.requestHistory.connect(self.on_card_show_history)
-                card._hb_history_connected = True
             card.set_title(inst.title)
             color = self.instance_color(inst)
             extra = self.fmt_last_update(
                 self._effective_last_update_ts(inst), with_label=True
             )
             card.update_status(color, extra)
-            self._update_card_buttons_state(title, inst, card)
+            card.set_running(running[inst])
 
-        it.setHidden(not self._instance_matches_filter(inst))
-
-        if title not in self.instance_order:
-            self.instance_order.append(title)
-            _prefs.setdefault("instances", {})["order"] = list(self.instance_order)
-            save_prefs(_prefs)
-
-        self.update_card_selection_styles()
+        visible = self._instance_matches_filter(inst, mode, running)
+        hidden = not visible
+        if it.isHidden() != hidden:
+            it.setHidden(hidden)
+            self._list_widths_dirty = True
 
     def _ordered_titles_snapshot(self) -> List[str]:
-        """Compose l’ordre final : prefs d’abord, puis titres restants."""
+        """Ordre des préférences, puis nouvelles instances dans l'ordre d'arrivée."""
         with _state_lock:
-            existing = list(_instances.keys())
-        ordered = [t for t in self.instance_order if t in existing]
-        for t in existing:
-            if t not in ordered:
-                ordered.append(t)
-        return ordered
+            existing = dict.fromkeys(_instances)
+        ordered = dict.fromkeys(t for t in self.instance_order if t in existing)
+        ordered.update(existing)
+        return list(ordered)
 
     def _refresh_one_card(self, title: str):
-        """Rafraîchit l'affichage d'une seule carte (voyant + texte)."""
-        try:
-            with _state_lock:
-                inst = _instances.get(title)
-            if inst:
-                self._ensure_item(title, inst)
-                self.update_card_selection_styles()
-        except Exception:
-            pass
+        self._update_cards([title])
 
     def refresh_list_full(self):
         self._list_widths_dirty = True
@@ -10968,24 +10883,10 @@ class SnowMasterGUI(QWidget):
         self._subs_list_title = None
         self._subs_list_fp = None
         self.list.clear()
-        for title in self._ordered_titles_snapshot():
-            with _state_lock:
-                inst = _instances.get(title)
-            if inst:
-                self._ensure_item(title, inst)
-                # mise à jour visuelle de la sélection
-        for i in range(self.list.count()):
-            it = self.list.item(i)
-            w = self.list.itemWidget(it)
-            if not w:
-                continue
-            w.set_selected(it.isSelected())
-        self._apply_instances_filter()
-        self._adjust_item_widths()
-        self.update_selected_details()
+        running = self._update_cards(self._ordered_titles_snapshot())
+        self.update_selected_details(running=running)
         self.update_sub_list()
-        self.update_card_selection_styles()
-        self.update_instances_count()
+        self.update_instances_count(running)
         self.update_global_dot()
 
     def refresh_cards_and_details(self):
@@ -10995,31 +10896,10 @@ class SnowMasterGUI(QWidget):
                 self._refresh_panic_button()
             except Exception:
                 pass
-            titles = []
-            for i in range(self.list.count()):
-                it = self.list.item(i)
-                if not it:
-                    continue
-                t = it.data(Qt.UserRole)
-                if t:
-                    titles.append(t)
-
-            instances_snapshot = []
-            with _state_lock:
-                for t in titles:
-                    inst = _instances.get(t)
-                    if inst:
-                        instances_snapshot.append((t, inst))
-
-            for title, inst in instances_snapshot:
-                self._ensure_item(title, inst)
-
-            self._apply_instances_filter()
-            self._adjust_item_widths()
-            self.update_selected_details()
+            running = self._update_cards()
+            self.update_selected_details(running=running)
             self.update_sub_list()
-            self.update_card_selection_styles()
-            self.update_instances_count()
+            self.update_instances_count(running)
             self._schedule_global_dot_update()
 
         except Exception as e:
@@ -11048,11 +10928,7 @@ class SnowMasterGUI(QWidget):
         self.update_card_selection_styles()
 
     def update_card_selection_styles(self):
-        sel_key = frozenset(
-            (it.data(Qt.UserRole), it.isSelected())
-            for i in range(self.list.count())
-            if (it := self.list.item(i)) and it.data(Qt.UserRole)
-        )
+        sel_key = frozenset(it.data(Qt.UserRole) for it in self.list.selectedItems())
         if sel_key == getattr(self, "_last_selection_key", None):
             return
         self._last_selection_key = sel_key
@@ -11063,7 +10939,7 @@ class SnowMasterGUI(QWidget):
                 continue
             card.set_selected(it.isSelected())
 
-    def update_selected_details(self, force: bool = False):
+    def update_selected_details(self, force: bool = False, running=None):
         """Met à jour le panneau 'Détails de l’instance' selon l’instance sélectionnée."""
         if not hasattr(self, "lbl_script"):
             return
@@ -11114,7 +10990,7 @@ class SnowMasterGUI(QWidget):
         )
         pid_txt = str(inst.pid) if inst.pid else "-"
         try:
-            running = self._is_instance_running(inst)
+            running = self._running_in_batch(inst, running)
         except Exception:
             running = False
 
@@ -11851,14 +11727,7 @@ class SnowMasterGUI(QWidget):
 
     def _refresh_bulk_pending_cards(self, titles):
         """Repaint immédiat des cartes concernées par la file 'Lancer tout'."""
-        for t in titles or []:
-            with _state_lock:
-                inst = _instances.get(t)
-            if inst:
-                try:
-                    self._ensure_item(t, inst)
-                except Exception:
-                    pass
+        self._update_cards(titles or [])
 
     def _cancel_bulk_launch(self):
         """Annule les lancements encore planifiés du 'Lancer tout'."""
@@ -14381,12 +14250,10 @@ class SnowMasterGUI(QWidget):
     def on_instances_reordered(self, titles_in_order: List[str]):
         """Persist l’ordre après drag & drop."""
         # Filtrer None / doublons au cas où
-        clean = [t for t in titles_in_order if t]
-        # Ajoute ceux non listés (si Qt n’a renvoyé que la page visible, par ex.)
+        ordered = dict.fromkeys(t for t in titles_in_order if t)
         with _state_lock:
-            for t in _instances.keys():
-                if t not in clean:
-                    clean.append(t)
+            ordered.update(dict.fromkeys(_instances))
+        clean = list(ordered)
         self.instance_order = clean
         _prefs.setdefault("instances", {})["order"] = clean
         save_prefs(_prefs)
@@ -14910,46 +14777,22 @@ def get_window_area(hwnd):
         return 0
 
 
-def find_hwnds_for_pid(pid):
+def find_hwnds_for_pid(pid, windows=None):
+    return [h for h in _current_windows(pid, windows) if is_top_level_candidate(h)]
+
+
+def find_hwnds_for_pid_allow_empty_title(pid, allow_owned=True, windows=None):
     hwnds = []
-
-    def enum_handler(hwnd, _):
+    for hwnd in _current_windows(pid, windows):
         try:
-            if not is_top_level_candidate(hwnd):
-                return
-            _, wnd_pid = win32process.GetWindowThreadProcessId(hwnd)
-            if wnd_pid == pid:
-                hwnds.append(hwnd)
-        except Exception:
-            pass
-
-    win32gui.EnumWindows(enum_handler, None)
-    return hwnds
-
-
-def find_hwnds_for_pid_allow_empty_title(pid, allow_owned=True):
-    """
-    Comme find_hwnds_for_pid mais accepte les fenêtres avec titre vide.
-    allow_owned=True : inclut les fenêtres avec owner (certaines apps ont une fenêtre principale "owned").
-    """
-    hwnds = []
-
-    def enum_handler(hwnd, _):
-        try:
-            if not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
-                return
             exstyle = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
             if exstyle & win32con.WS_EX_TOOLWINDOW:
-                return
+                continue
             if not allow_owned and win32gui.GetWindow(hwnd, win32con.GW_OWNER):
-                return
-            _, wnd_pid = win32process.GetWindowThreadProcessId(hwnd)
-            if wnd_pid == pid:
-                hwnds.append(hwnd)
+                continue
+            hwnds.append(hwnd)
         except Exception:
-            pass
-
-    win32gui.EnumWindows(enum_handler, None)
+            continue
     return hwnds
 
 
@@ -14974,12 +14817,62 @@ def find_hwnds_for_pid_minimal(pid):
     return hwnds
 
 
-def get_recent_child_pids(root_pid, since_ts):
+def _children_by_parent():
+    """Une capture des liens PID/parent par passe, sans modifier le cache de psutil."""
+    # Sous Windows, Process.children() redemande cette table pour chaque racine.
+    # Si cette optimisation interne est absente, garder l'API publique de psutil.
+    try:
+        by_parent = {}
+        for pid, parent in psutil._ppid_map().items():
+            by_parent.setdefault(parent, []).append(pid)
+        return by_parent
+    except (AttributeError, TypeError, NotImplementedError, OSError, psutil.Error):
+        return None
+
+
+def _descendants(root, by_parent):
+    if by_parent is None:
+        yield from root.children(recursive=True)
+        return
+    seen = {root.pid}
+    pending = [root]
+    while pending:
+        parent = pending.pop()
+        for pid in by_parent.get(parent.pid, ()):
+            if pid in seen:
+                continue
+            seen.add(pid)
+            try:
+                child = psutil.Process(pid)
+                # Un PID de parent réutilisé ne doit jamais adopter un ancien enfant.
+                if child.create_time() < parent.create_time():
+                    continue
+            except (psutil.Error, OSError):
+                continue
+            pending.append(child)
+            yield child
+
+
+_launch_scan_lock = threading.Lock()
+_launch_snapshot = None
+
+
+def _launch_inventory():
+    """Partager une passe entre lancements simultanés, jamais entre deux polls à 250 ms."""
+    global _launch_snapshot
+    with _launch_scan_lock:
+        now = time.monotonic()
+        if _launch_snapshot is None or now - _launch_snapshot[0] >= 0.125:
+            _launch_snapshot = (now, _children_by_parent(), _visible_windows_by_pid())
+        return _launch_snapshot[1:]
+
+
+def get_recent_child_pids(root_pid, since_ts, by_parent=None):
     pids = set()
     try:
         root = psutil.Process(root_pid)
         pids.add(root_pid)
-        for child in root.children(recursive=True):
+        for child in _descendants(root, by_parent):
             try:
                 if child.create_time() >= since_ts - 1:
                     pids.add(child.pid)
@@ -15090,7 +14983,8 @@ def wait_for_windows_with_early_register(
             raise TimeoutError(
                 f"Timeout fenêtre >= {int(min_screen_ratio*100)}% écran."
             )
-        candidate_pids = get_recent_child_pids(p.pid, start_ts)
+        by_parent, windows = _launch_inventory()
+        candidate_pids = get_recent_child_pids(p.pid, start_ts, by_parent)
 
         # === EARLY CLICK sur la fenêtre de connexion (mode AnkaBot) ===
         # En mode require_connexion_click_before_loading, on clique d'abord "Connexion"
@@ -15099,7 +14993,7 @@ def wait_for_windows_with_early_register(
             for cpid in list(candidate_pids):
                 if cpid in clicked_connexion_pids:
                     continue
-                for h in find_hwnds_for_pid_allow_empty_title(cpid):
+                for h in find_hwnds_for_pid_allow_empty_title(cpid, windows=windows):
                     try:
                         if not win32gui.IsWindowVisible(h):
                             continue
@@ -15137,7 +15031,7 @@ def wait_for_windows_with_early_register(
                     time.sleep(poll_interval)
                     continue
             for cpid in list(candidate_pids):
-                for h in find_hwnds_for_pid(cpid):
+                for h in find_hwnds_for_pid(cpid, windows=windows):
                     try:
                         # Renommer la petite fenêtre de lancement (avant la grande) en
                         # "Lancement de <title>" si elle est visible et de taille inférieure
@@ -15187,7 +15081,7 @@ def wait_for_windows_with_early_register(
 
         # Main window detection
         for cpid in list(candidate_pids):
-            for h in find_hwnds_for_pid(cpid):
+            for h in find_hwnds_for_pid(cpid, windows=windows):
                 area = get_window_area(h)
                 if area >= threshold:
                     set_flow_log_context(pid=cpid)
@@ -15315,12 +15209,13 @@ def wait_for_large_window_for_process(
             raise TimeoutError(
                 f"Timeout fenêtre >= {int(min_screen_ratio * 100)}% écran."
             )
-        candidate_pids = get_recent_child_pids(p.pid, start_ts)
+        by_parent, windows = _launch_inventory()
+        candidate_pids = get_recent_child_pids(p.pid, start_ts, by_parent)
         if require_connexion_click_before_loading and connexion_image:
             for cpid in list(candidate_pids):
                 if cpid in clicked_connexion_pids:
                     continue
-                for h in find_hwnds_for_pid_allow_empty_title(cpid):
+                for h in find_hwnds_for_pid_allow_empty_title(cpid, windows=windows):
                     try:
                         if not win32gui.IsWindowVisible(h):
                             continue
@@ -15358,7 +15253,7 @@ def wait_for_large_window_for_process(
                 f"poll #{poll_count} candidate_pids={candidate_pids} elapsed={now - start_ts:.1f}s"
             )
         for cpid in list(candidate_pids):
-            hwnds = find_hwnds_for_pid_allow_empty_title(cpid)
+            hwnds = find_hwnds_for_pid_allow_empty_title(cpid, windows=windows)
             if log_progress and poll_count > 0 and poll_count % 40 == 0 and hwnds:
                 _log_empty(f"  cpid={cpid} hwnds={len(hwnds)}")
             for h in hwnds:
@@ -15750,34 +15645,20 @@ def _has_flag_in_cmdline(cmdline, name: str) -> bool:
     return False
 
 
-def _all_subprocess_cmdlines(root_pid):
-    """Collecte cmdlines de root + tous les enfants récursifs (liste de (pid, cmdline))."""
-    out = []
-    try:
-        root = psutil.Process(root_pid)
+def _subprocess_cmdlines(root, by_parent):
+    """Lire la racine en premier, puis ses enfants uniquement si nécessaire."""
+    def read(process):
         try:
-            out.append((root.pid, root.cmdline() or []))
-        except Exception:
-            # fallback: parfois cmdline non lisible pour le pid root
-            try:
-                info = root.as_dict(attrs=["cmdline"])
-                out.append((root.pid, info.get("cmdline") or []))
-            except Exception:
-                out.append((root.pid, []))
-        for child in root.children(recursive=True):
-            try:
-                out.append((child.pid, child.cmdline() or []))
-            except Exception:
-                try:
-                    info = child.as_dict(attrs=["cmdline"])
-                    out.append((child.pid, info.get("cmdline") or []))
-                except Exception:
-                    out.append((child.pid, []))
-    except psutil.NoSuchProcess:
-        pass
-    except Exception:
-        pass
-    return out
+            return process.cmdline() or []
+        except (psutil.Error, OSError):
+            return []
+
+    yield root.pid, read(root)
+    try:
+        for child in _descendants(root, by_parent):
+            yield child.pid, read(child)
+    except (psutil.Error, OSError):
+        return
 
 
 def _debug_print_proc(info: dict):
@@ -15831,6 +15712,8 @@ def scan_snowbot_processes_by_cmdline(
     if known_titles is not None:
         known_titles_norm = {str(t).strip().lower() for t in known_titles if t}
 
+    by_parent = _children_by_parent()
+    windows = _visible_windows_by_pid()
     for p in psutil.process_iter(["pid", "name"]):
         try:
             pid = p.info.get("pid")
@@ -15889,20 +15772,9 @@ def scan_snowbot_processes_by_cmdline(
             # récupère cmdlines du proc et de ses enfants, puis parse pour title/controller
             title = None
             controller = None
-            cmd_candidates = []
-            try:
-                cmd_candidates = _all_subprocess_cmdlines(pid)
-            except Exception:
-                cmd_candidates = []
-            # always also attempt p.cmdline() directly
-            try:
-                raw = p.cmdline()
-                if raw:
-                    cmd_candidates.insert(0, (pid, raw))
-            except Exception:
-                pass
-
-            # parse through collected cmdlines
+            cmd_candidates = _subprocess_cmdlines(p, by_parent)
+            if verbose:
+                cmd_candidates = list(cmd_candidates)
             is_empty = False
             for cpid, cl in cmd_candidates:
                 if not cl:
@@ -15926,7 +15798,7 @@ def scan_snowbot_processes_by_cmdline(
 
             # best-effort hwnd
             try:
-                hwnd = get_main_hwnd(pid)
+                hwnd = get_main_hwnd(pid, windows)
             except Exception:
                 hwnd = None
 
@@ -15934,15 +15806,14 @@ def scan_snowbot_processes_by_cmdline(
                 "pid": pid,
                 "exe": exe,
                 "name": name,
-                "cmdline": [
-                    cl for (_p, cl) in cmd_candidates
-                ],  # list of cmdline lists for debug
                 "title": title,
                 "controller": controller,
                 "empty": is_empty,
                 "hwnd": hwnd,
                 "username": p.info.get("username"),
             }
+            if verbose:
+                rec["cmdline"] = [cl for _, cl in cmd_candidates]
             out[pid] = rec
 
         except psutil.AccessDenied:
@@ -17513,94 +17384,6 @@ def load_paths():
         print("WARN load_paths:", e)
 
 
-def _ensure_playwright_ready():
-    """
-    Vérifie que Playwright + Chromium (headless) sont prêts sur cette machine.
-    - Force un dossier de navigateurs dédié : SnowMaster/browsers/ (writable).
-    - Migration : si l'ancien dossier pw-browsers existe et browsers non, on le renomme.
-    - On n'installe que le strict minimum : chromium headless shell (--only-shell), pas le full browser ni ffmpeg.
-    - ffmpeg n'est pas utilisé par cette app (pas d'enregistrement vidéo).
-    Retourne: (ok: bool, err: str|None)
-    """
-    browsers_dir = os.path.join(ANKADIR, "browsers")
-    pw_browsers_legacy = os.path.join(ANKADIR, "pw-browsers")
-
-    try:
-        # 1) Migration : ancien dossier pw-browsers -> browsers (une seule fois)
-        if os.path.isdir(pw_browsers_legacy) and not os.path.isdir(browsers_dir):
-            try:
-                os.rename(pw_browsers_legacy, browsers_dir)
-            except Exception:
-                pass
-        # 2) Dossier stable pour les navigateurs (évite permissions, même chemin en .exe)
-        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", browsers_dir)
-        os.makedirs(browsers_dir, exist_ok=True)
-    except Exception:
-        pass
-
-    # 3) Essayer de lancer Chromium tout de suite (si déjà installé, ça suffit)
-    try:
-        from playwright.sync_api import sync_playwright
-
-        with sync_playwright() as pw:
-            b = pw.chromium.launch(
-                headless=True
-            )  # headless uniquement -> headless shell suffit
-            b.close()
-        return True, None
-    except Exception as e_launch:
-        # 4) Pas prêt -> installer uniquement le headless shell (strict minimum, pas ffmpeg)
-        #    --only-shell : évite de télécharger le full Chromium (headless suffit pour notre usage)
-        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = (
-            browsers_dir  # force notre dossier pour l'install
-        )
-        install_args = ["playwright", "install", "chromium", "--only-shell"]
-        try:
-            from playwright.__main__ import main as pw_cli_main
-
-            old_argv = list(sys.argv)
-            sys.argv = install_args
-            try:
-                pw_cli_main()
-            finally:
-                sys.argv = old_argv
-        except Exception as e_cli:
-            if getattr(sys, "frozen", False):
-                return (
-                    False,
-                    f"{e_launch}\nInstall failed (frozen): {e_cli}\nEn .exe, installez Playwright/Chromium manuellement ou incluez-les au packaging.",
-                )
-            try:
-                subprocess.run(
-                    [
-                        sys.executable,
-                        "-m",
-                        "playwright",
-                        "install",
-                        "chromium",
-                        "--only-shell",
-                    ],
-                    check=True,
-                    env={**os.environ, "PLAYWRIGHT_BROWSERS_PATH": browsers_dir},
-                )
-            except Exception as e_sub:
-                return (
-                    False,
-                    f"{e_launch}\nInstall failed: {e_cli}\nSubprocess failed: {e_sub}",
-                )
-
-        # 5) Re-tenter un launch après install
-        try:
-            from playwright.sync_api import sync_playwright
-
-            with sync_playwright() as pw:
-                b = pw.chromium.launch(headless=True)
-                b.close()
-            return True, None
-        except Exception as e_after:
-            return False, f"Install seemed to run but launch still fails: {e_after}"
-
-
 # ======================== FENÊTRE DE CHARGEMENT ============================
 class LoadingSplash(QWidget):
     """
@@ -17922,12 +17705,7 @@ def main():
 
     def _prepare_and_show_main():
         _load_holdings_from_disk()
-        ok_pw, err_pw = _ensure_playwright_ready()
-        if not ok_pw:
-            try:
-                print("Playwright init error:", err_pw)
-            except Exception:
-                pass
+        _load_price_cache()
         w = SnowMasterGUI()
         splash.finished.connect(lambda: _on_splash_closed(w))
         # Une fois la préparation terminée, on termine proprement le splash :
@@ -17954,12 +17732,7 @@ def main():
         main_win._fade_anim = anim
         anim.start()
 
-        def _start_initial_scrape():
-            fetch_reference_prices_async(
-                on_done=lambda: QTimer.singleShot(0, main_win.update_revenue_counter)
-            )
-
-        anim.finished.connect(_start_initial_scrape)
+        anim.finished.connect(fetch_reference_prices_async)
 
     # Démarrer la préparation après un court délai pour laisser la barre démarrer
     QTimer.singleShot(220, _prepare_and_show_main)
