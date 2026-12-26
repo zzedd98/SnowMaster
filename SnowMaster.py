@@ -3265,7 +3265,7 @@ class InstanceState:
         self.title: str = title
         self.pid: Optional[int] = None
         self.hwnd: Optional[int] = None
-        self.ram: tuple = (None, 0)  # (inst.pid lors de la mesure, octets)
+        self.ram: int = 0  # octets, lus par le scan complet (0 = inconnu)
         # self.sub_map: Dict[str, float] = {}
         self.sub_map: Dict[str, Dict[str, float]] = {}
         self.last_heartbeat: float = 0.0
@@ -4208,6 +4208,7 @@ def api_register():
         inst.title = title
         inst.awaiting_first_hb = True
         inst.stopped = False
+        inst.ram = 0  # nouveau lancement : l'ancienne mesure ne vaut plus
         if "pid" in data:
             try:
                 inst.pid = int(data["pid"])
@@ -10114,11 +10115,9 @@ class SnowMasterGUI(QWidget):
     def _card_extra_text(self, inst: InstanceState) -> Tuple[str, str]:
         """Ligne 2 de la carte : RAM à gauche, « - heure du dernier update » à droite."""
         last = self.fmt_last_update(self._effective_last_update_ts(inst))
-        pid, octets = inst.ram
-        # Après un arrêt ou une relance, la mesure de l'ancien process ne vaut plus
-        if inst.stopped or not octets or pid != inst.pid:
+        if inst.stopped or not inst.ram:
             return "", last
-        mo = octets / 1024**2
+        mo = inst.ram / 1024**2
         ram = f"{mo:.0f} Mo" if mo < 1024 else f"{mo / 1024:.1f} Go".replace(".", ",")
         return ram, f"- {last}"
 
@@ -12816,7 +12815,7 @@ class SnowMasterGUI(QWidget):
                     with _state_lock:
                         for t, inst in _instances.items():
                             procs = processes_by_title.get(t, [])
-                            inst.ram = (inst.pid, sum(i["ram"] for i in procs))
+                            inst.ram = sum(i["ram"] for i in procs)
             else:
                 scan_log(
                     "[SCAN_PIDS] Scan léger : pas d'énumération globale des processus"
@@ -15827,7 +15826,8 @@ def scan_snowbot_processes_by_cmdline(
                 hwnd = None
 
             try:
-                ram = p.memory_full_info().uss
+                # rss et pas uss : un seul appel léger, jamais refusé par Windows
+                ram = p.memory_info().rss
             except Exception:
                 ram = 0
 
@@ -17225,6 +17225,7 @@ def restore_running_instances_from_cmdline():
                 # évite override si l'instance existe déjà
                 if title in _instances:
                     inst = _instances[title]
+                    inst.ram = info["ram"]
                     # compléter pid/hwnd si manquants
                     if (not inst.pid) and info.get("pid"):
                         try:
@@ -17271,6 +17272,7 @@ def restore_running_instances_from_cmdline():
 
                 # Crée et enregistre l'instance restaurée
                 inst = InstanceState(title)
+                inst.ram = info["ram"]
                 try:
                     inst.pid = int(info.get("pid") or 0)
                 except Exception:
