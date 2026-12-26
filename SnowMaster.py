@@ -8080,11 +8080,21 @@ class InstanceItemWidget(QWidget):
         self.lbl_title = QLabel(title)
         self.lbl_title.setObjectName("CardTitle")
         self.lbl_title.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        # Un nom trop long est coupé au lieu de décaler l'heure et les boutons
+        self.lbl_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.lbl_extra = QLabel("")
         self.lbl_extra.setObjectName("ExtraLabel")
         self.lbl_extra.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        # Label séparé : l'heure reste calée à droite, avec ou sans RAM
+        self.lbl_last = QLabel("")
+        self.lbl_last.setObjectName("ExtraLabel")
+        self.lbl_last.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        extrarow = QHBoxLayout()
+        extrarow.setSpacing(0)
+        extrarow.addWidget(self.lbl_extra, 1)
+        extrarow.addWidget(self.lbl_last, 0, Qt.AlignRight)
         textcol.addWidget(self.lbl_title)
-        textcol.addWidget(self.lbl_extra)
+        textcol.addLayout(extrarow)
         lay.addLayout(textcol, 1)
 
         self.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -8370,7 +8380,12 @@ class InstanceItemWidget(QWidget):
         self._cached_anim_on = anim_on
 
     def update_status(
-        self, color_hex: str, extra_text: str = "", *, force: bool = False
+        self,
+        color_hex: str,
+        extra_text: str = "",
+        last_text: str = "",
+        *,
+        force: bool = False,
     ):
         if not (color_hex or "").strip():
             color_hex = CLR_GREY
@@ -8378,6 +8393,8 @@ class InstanceItemWidget(QWidget):
         sev = self._sev_from_color(color_hex)
         anim_on = card_animations_enabled()
 
+        if self.lbl_last.text() != last_text:
+            self.lbl_last.setText(last_text)
         if not force and self._status_unchanged(color_hex, extra_text, sev, anim_on):
             return
 
@@ -10094,16 +10111,16 @@ class SnowMasterGUI(QWidget):
         except Exception:
             return "-"
 
-    def _card_extra_text(self, inst: InstanceState) -> str:
-        """Ligne 2 de la carte : « RAM - heure du dernier update »."""
+    def _card_extra_text(self, inst: InstanceState) -> Tuple[str, str]:
+        """Ligne 2 de la carte : RAM à gauche, « - heure du dernier update » à droite."""
         last = self.fmt_last_update(self._effective_last_update_ts(inst))
         pid, octets = inst.ram
         # Après un arrêt ou une relance, la mesure de l'ancien process ne vaut plus
         if inst.stopped or not octets or pid != inst.pid:
-            return last
+            return "", last
         mo = octets / 1024**2
         ram = f"{mo:.0f} Mo" if mo < 1024 else f"{mo / 1024:.1f} Go".replace(".", ",")
-        return f"{ram} - {last}"
+        return ram, f"- {last}"
 
     @staticmethod
     def _effective_last_update_ts(inst: InstanceState) -> float:
@@ -10865,7 +10882,7 @@ class SnowMasterGUI(QWidget):
         if card:
             card.set_title(inst.title)
             color = self.instance_color(inst)
-            card.update_status(color, self._card_extra_text(inst))
+            card.update_status(color, *self._card_extra_text(inst))
             card.set_running(running[inst])
 
         visible = self._instance_matches_filter(inst, mode, running)
@@ -13732,7 +13749,7 @@ class SnowMasterGUI(QWidget):
                 if not inst:
                     continue
                 color = self.instance_color(inst)
-                card.update_status(color, self._card_extra_text(inst), force=True)
+                card.update_status(color, *self._card_extra_text(inst), force=True)
         except Exception as e:
             app_log_warn(f"Rafraîchissement styles cartes: {e}")
 
