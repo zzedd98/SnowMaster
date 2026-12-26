@@ -3265,6 +3265,7 @@ class InstanceState:
         self.title: str = title
         self.pid: Optional[int] = None
         self.hwnd: Optional[int] = None
+        self.ram: tuple = (None, 0)  # (inst.pid lors de la mesure, octets)
         # self.sub_map: Dict[str, float] = {}
         self.sub_map: Dict[str, Dict[str, float]] = {}
         self.last_heartbeat: float = 0.0
@@ -10085,14 +10086,24 @@ class SnowMasterGUI(QWidget):
         self.update_instances_count(running)
 
     @staticmethod
-    def fmt_last_update(ts: float, with_label: bool = False) -> str:
+    def fmt_last_update(ts: float) -> str:
         if not ts or ts <= 0:
-            return "Last Update : -" if with_label else "-"
+            return "-"
         try:
-            hhmm = datetime.fromtimestamp(ts).strftime("%H:%M")
-            return f"Last Update : {hhmm}" if with_label else hhmm
+            return datetime.fromtimestamp(ts).strftime("%H:%M")
         except Exception:
-            return "Last Update : -" if with_label else "-"
+            return "-"
+
+    def _card_extra_text(self, inst: InstanceState) -> str:
+        """Ligne 2 de la carte : « RAM - heure du dernier update »."""
+        last = self.fmt_last_update(self._effective_last_update_ts(inst))
+        pid, octets = inst.ram
+        # Après un arrêt ou une relance, la mesure de l'ancien process ne vaut plus
+        if inst.stopped or not octets or pid != inst.pid:
+            return last
+        mo = octets / 1024**2
+        ram = f"{mo:.0f} Mo" if mo < 1024 else f"{mo / 1024:.1f} Go".replace(".", ",")
+        return f"{ram} - {last}"
 
     @staticmethod
     def _effective_last_update_ts(inst: InstanceState) -> float:
@@ -10854,10 +10865,7 @@ class SnowMasterGUI(QWidget):
         if card:
             card.set_title(inst.title)
             color = self.instance_color(inst)
-            extra = self.fmt_last_update(
-                self._effective_last_update_ts(inst), with_label=True
-            )
-            card.update_status(color, extra)
+            card.update_status(color, self._card_extra_text(inst))
             card.set_running(running[inst])
 
         visible = self._instance_matches_filter(inst, mode, running)
@@ -10985,9 +10993,7 @@ class SnowMasterGUI(QWidget):
         )
         effective_exe = (getattr(inst, "exe_path", None) or "").strip() or (EXE or "")
         exe_dir_txt = self._format_exe_dir_label(effective_exe)
-        status_txt = self.fmt_last_update(
-            self._effective_last_update_ts(inst), with_label=False
-        )
+        status_txt = self.fmt_last_update(self._effective_last_update_ts(inst))
         pid_txt = str(inst.pid) if inst.pid else "-"
         try:
             running = self._running_in_batch(inst, running)
@@ -12790,6 +12796,10 @@ class SnowMasterGUI(QWidget):
                 # Cache pour les lancements (évite un process_iter sur le thread UI)
                 if scan_ok:
                     set_ankabot_process_cache(processes_by_title)
+                    with _state_lock:
+                        for t, inst in _instances.items():
+                            procs = processes_by_title.get(t, [])
+                            inst.ram = (inst.pid, sum(i["ram"] for i in procs))
             else:
                 scan_log(
                     "[SCAN_PIDS] Scan léger : pas d'énumération globale des processus"
@@ -13722,10 +13732,7 @@ class SnowMasterGUI(QWidget):
                 if not inst:
                     continue
                 color = self.instance_color(inst)
-                extra = self.fmt_last_update(
-                    self._effective_last_update_ts(inst), with_label=True
-                )
-                card.update_status(color, extra, force=True)
+                card.update_status(color, self._card_extra_text(inst), force=True)
         except Exception as e:
             app_log_warn(f"Rafraîchissement styles cartes: {e}")
 
@@ -15802,8 +15809,14 @@ def scan_snowbot_processes_by_cmdline(
             except Exception:
                 hwnd = None
 
+            try:
+                ram = p.memory_full_info().uss
+            except Exception:
+                ram = 0
+
             rec = {
                 "pid": pid,
+                "ram": ram,
                 "exe": exe,
                 "name": name,
                 "title": title,
