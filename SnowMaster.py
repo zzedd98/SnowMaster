@@ -5215,6 +5215,24 @@ def apply_dark_blue_style(app: QApplication):
             background: #1e293b;
             color: #e2e8f0;
         }
+        QPushButton#RamSortButton {
+            background: #0b1220;
+            color: #94a3b8;
+            border: 1px solid rgba(148,163,184,0.22);
+            border-bottom: none;
+            border-radius: 0px;
+            border-top-left-radius: 9px;
+            border-top-right-radius: 9px;
+            padding: 4px 6px;
+            font-size: 12px;
+        }
+        QPushButton#RamSortButton:hover { background: #1e293b; color: #e2e8f0; }
+        QPushButton#RamSortButton[sorting="true"] {
+            background: #1e3a5f;
+            color: #f8fafc;
+            border: 1px solid rgba(96,165,250,0.55);
+            border-bottom: 2px solid #60a5fa;
+        }
         QFrame#InstancesPanelBody {
             background: transparent;
             border: none;
@@ -8645,6 +8663,15 @@ class _NoFocusItemDelegate(QStyledItemDelegate):
         super().paint(painter, opt, index)
 
 
+class _InstanceItem(QListWidgetItem):
+    """Item triable par rang : sortItems() déplace les cartes sans les recréer."""
+
+    RANK_ROLE = Qt.UserRole + 1
+
+    def __lt__(self, other):
+        return self.data(self.RANK_ROLE) < other.data(self.RANK_ROLE)
+
+
 class ItemPerWidgetList(QListWidget):
     """
     QListWidget des instances : molette = défilement horizontal fluide (px par cran).
@@ -9193,6 +9220,18 @@ class SnowMasterGUI(QWidget):
             self._on_instances_filter_changed
         )
         tabs_row.addWidget(self.instances_filter_tabs, 0, Qt.AlignLeft | Qt.AlignBottom)
+        self._ram_sort = 0  # 0 = ordre normal, -1 = décroissant, 1 = croissant
+        self.btn_ram_sort = QPushButton("RAM")
+        self.btn_ram_sort.setObjectName("RamSortButton")
+        self.btn_ram_sort.setFixedWidth(64)
+        self.btn_ram_sort.setCursor(Qt.PointingHandCursor)
+        self.btn_ram_sort.setFocusPolicy(Qt.NoFocus)
+        self.btn_ram_sort.setToolTip(
+            "Trier par RAM : décroissant, croissant, puis retour à l'ordre normal"
+        )
+        self.btn_ram_sort.clicked.connect(self._on_ram_sort_clicked)
+        tabs_row.addSpacing(6)
+        tabs_row.addWidget(self.btn_ram_sort, 0, Qt.AlignBottom)
         tabs_row.addStretch(1)
         group_layout.addLayout(tabs_row)
 
@@ -10113,13 +10152,13 @@ class SnowMasterGUI(QWidget):
             return "-"
 
     def _card_extra_text(self, inst: InstanceState) -> Tuple[str, str]:
-        """Ligne 2 de la carte : RAM à gauche, « - heure du dernier update » à droite."""
+        """Ligne 2 de la carte : RAM à gauche, heure du dernier update à droite."""
         last = self.fmt_last_update(self._effective_last_update_ts(inst))
         if inst.stopped or not inst.ram:
             return "", last
         mo = inst.ram / 1024**2
         ram = f"{mo:.0f} Mo" if mo < 1024 else f"{mo / 1024:.1f} Go".replace(".", ",")
-        return ram, f"- {last}"
+        return ram, last
 
     @staticmethod
     def _effective_last_update_ts(inst: InstanceState) -> float:
@@ -10673,6 +10712,40 @@ class SnowMasterGUI(QWidget):
             if (it := self.list.item(i)) is not None
         }
 
+    def _on_ram_sort_clicked(self):
+        """Décroissant -> croissant -> ordre normal."""
+        self._ram_sort = {0: -1, -1: 1, 1: 0}[self._ram_sort]
+        self.btn_ram_sort.setText({0: "RAM", -1: "RAM ▼", 1: "RAM ▲"}[self._ram_sort])
+        self.btn_ram_sort.setProperty("sorting", "true" if self._ram_sort else "false")
+        self.btn_ram_sort.style().unpolish(self.btn_ram_sort)
+        self.btn_ram_sort.style().polish(self.btn_ram_sort)
+        # Un glisser-déposer pendant le tri écraserait l'ordre enregistré
+        self.list.setDragEnabled(not self._ram_sort)
+        self._sort_cards()
+        self.list.horizontalScrollBar().setValue(0)
+
+    def _sort_cards(self):
+        """Réordonne l'affichage seulement ; instance_order et les prefs ne changent pas."""
+        items = self._items_by_title()
+        normal = {t: i for i, t in enumerate(self.instance_order)}
+        ram = {}
+        with _state_lock:
+            for t in items:
+                inst = _instances.get(t)
+                ram[t] = inst.ram if inst and not inst.stopped else 0
+
+        def key(t):
+            rang = normal.get(t, len(normal))
+            # RAM inconnue ou instance arrêtée : toujours à la fin
+            return (not ram[t], self._ram_sort * ram[t], rang) if self._ram_sort else rang
+
+        titles = sorted(items, key=key)
+        if titles == list(items):
+            return
+        for rank, t in enumerate(titles):
+            items[t].setData(_InstanceItem.RANK_ROLE, rank)
+        self.list.sortItems()
+
     def _update_cards(self, titles=None):
         items = self._items_by_title()
         with _state_lock:
@@ -10696,13 +10769,15 @@ class SnowMasterGUI(QWidget):
             self.instance_order.extend(additions)
             _prefs.setdefault("instances", {})["order"] = list(self.instance_order)
             save_prefs(_prefs)
+        if self._ram_sort:
+            self._sort_cards()
         self._adjust_item_widths()
         self.update_card_selection_styles()
         return running
 
     def _ensure_item(self, title, inst, it, mode, running):
         if it is None:
-            it = QListWidgetItem()
+            it = _InstanceItem()
             it.setData(Qt.UserRole, title)
             it.setSizeHint(QSize(self._card_width(), instance_card_height()))
 
@@ -10935,7 +11010,12 @@ class SnowMasterGUI(QWidget):
 
     def selected_titles(self) -> list:
         # Récupère le titre stocké dans Qt.UserRole pour chaque item sélectionné
-        return [it.data(Qt.UserRole) for it in self.list.selectedItems() if it]
+        titles = [it.data(Qt.UserRole) for it in self.list.selectedItems() if it]
+        if self._ram_sort:
+            # Le tri par RAM est visuel : « Lancer tout » garde l'ordre normal
+            normal = {t: i for i, t in enumerate(self.instance_order)}
+            titles.sort(key=lambda t: normal.get(t, len(normal)))
+        return titles
 
     def _on_delete_key_kill_selected(self):
         """Raccourci Suppr/Delete : terminer le process des instances sélectionnées."""
