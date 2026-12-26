@@ -3248,6 +3248,15 @@ def is_pid_alive(pid: Optional[int]) -> bool:
         return False
 
 
+def read_pid_ram(pid: Optional[int]) -> int:
+    """RAM du processus en octets (0 si inconnu). Un seul appel léger, sans parcours."""
+    try:
+        # rss et pas uss : jamais refusé par Windows
+        return psutil.Process(int(pid)).memory_info().rss if pid else 0
+    except Exception:
+        return 0
+
+
 def is_hwnd_valid(hwnd: Optional[int]) -> bool:
     try:
         return (
@@ -3265,7 +3274,9 @@ class InstanceState:
         self.title: str = title
         self.pid: Optional[int] = None
         self.hwnd: Optional[int] = None
-        self.ram: int = 0  # octets, lus par le scan complet (0 = inconnu)
+        self.ram: int = 0  # octets (0 = inconnu)
+        # PID du client, distinct de pid que les heartbeats peuvent remplacer
+        self.ram_pid: Optional[int] = None
         # self.sub_map: Dict[str, float] = {}
         self.sub_map: Dict[str, Dict[str, float]] = {}
         self.last_heartbeat: float = 0.0
@@ -4208,10 +4219,11 @@ def api_register():
         inst.title = title
         inst.awaiting_first_hb = True
         inst.stopped = False
-        inst.ram = 0  # nouveau lancement : l'ancienne mesure ne vaut plus
         if "pid" in data:
             try:
                 inst.pid = int(data["pid"])
+                inst.ram_pid = inst.pid
+                inst.ram = read_pid_ram(inst.pid)
             except:
                 pass
         if "hwnd" in data:
@@ -12893,9 +12905,9 @@ class SnowMasterGUI(QWidget):
                 if scan_ok:
                     set_ankabot_process_cache(processes_by_title)
                     with _state_lock:
-                        for t, inst in _instances.items():
-                            procs = processes_by_title.get(t, [])
-                            inst.ram = sum(i["ram"] for i in procs)
+                        for t, procs in processes_by_title.items():
+                            if t in _instances:
+                                _instances[t].ram_pid = procs[0]["pid"]
             else:
                 scan_log(
                     "[SCAN_PIDS] Scan léger : pas d'énumération globale des processus"
@@ -12962,6 +12974,7 @@ class SnowMasterGUI(QWidget):
                                 f"[SCAN_PIDS] '{title}': ✓ Instance marquée comme stoppée"
                             )
                         continue
+                    inst.ram = read_pid_ram(inst.ram_pid) or read_pid_ram(pid)
                     # Copier les valeurs nécessaires pour éviter les accès concurrents
                     instances_snapshot.append(
                         {
@@ -15905,15 +15918,8 @@ def scan_snowbot_processes_by_cmdline(
             except Exception:
                 hwnd = None
 
-            try:
-                # rss et pas uss : un seul appel léger, jamais refusé par Windows
-                ram = p.memory_info().rss
-            except Exception:
-                ram = 0
-
             rec = {
                 "pid": pid,
-                "ram": ram,
                 "exe": exe,
                 "name": name,
                 "title": title,
@@ -17305,7 +17311,8 @@ def restore_running_instances_from_cmdline():
                 # évite override si l'instance existe déjà
                 if title in _instances:
                     inst = _instances[title]
-                    inst.ram = info["ram"]
+                    inst.ram_pid = info["pid"]
+                    inst.ram = read_pid_ram(inst.ram_pid)
                     # compléter pid/hwnd si manquants
                     if (not inst.pid) and info.get("pid"):
                         try:
@@ -17352,7 +17359,8 @@ def restore_running_instances_from_cmdline():
 
                 # Crée et enregistre l'instance restaurée
                 inst = InstanceState(title)
-                inst.ram = info["ram"]
+                inst.ram_pid = info["pid"]
+                inst.ram = read_pid_ram(inst.ram_pid)
                 try:
                     inst.pid = int(info.get("pid") or 0)
                 except Exception:
